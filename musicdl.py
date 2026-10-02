@@ -207,6 +207,11 @@ YOUTUBE_403_HINT = [
     "  Newer YouTube changes also need a JavaScript runtime for yt-dlp: install Deno (https://deno.com),",
     "  then restart the app and press Retry.",
 ]
+# scdl checks --auth-token before downloading and crashes if SoundCloud answers anything but
+# 200/401 (e.g. 403 for a token from SoundCloud's official API, which scdl's API doesn't accept).
+TOKEN_REJECTED_RE = re.compile(r"is_auth_token_valid|Invalid auth_token", re.I)
+_rejected_sc_tokens: set[str] = set()   # tokens scdl refused this session; don't retry them every time
+
 SOUNDCLOUD_403_HINT = [
     "! SoundCloud still refused the download (HTTP 403). Things to try:",
     "    pip install -U scdl yt-dlp curl_cffi      (SoundCloud blocks outdated downloaders)",
@@ -302,20 +307,38 @@ def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None
         cmd.append("--onlymp3")
     elif fmt == "flac":
         cmd.append("--flac")
-    if auth_token:
-        cmd += ["--auth-token", auth_token]              # your private tracks / likes
     lines: list[str] = []
-    if run(cmd, log, lines):
+
+    def attempt(token: str | None) -> bool:
+        lines.clear()
+        return run(cmd + (["--auth-token", token] if token else []), log, lines)
+
+    def saw(pattern: re.Pattern) -> bool:
+        return any(pattern.search(line) for line in lines)
+
+    token = auth_token
+    if token and token in _rejected_sc_tokens:
+        log("  (Downloading without your SoundCloud login: SoundCloud refused it earlier.)")
+        token = None
+    if attempt(token):
         return True
-    if not any(FORBIDDEN_RE.search(line) for line in lines):
+    if token and saw(TOKEN_REJECTED_RE):
+        _rejected_sc_tokens.add(token)
+        token = None
+        log("! SoundCloud refused your connected login, so scdl stopped before downloading.")
+        log("  Retrying without it (public tracks don't need a login)...")
+        log("  For private tracks or likes: Disconnect SoundCloud, then connect with 'Use a token'")
+        log("  (your browser's oauth_token cookie), which is the login type scdl accepts.")
+        if attempt(None):
+            return True
+    if not saw(FORBIDDEN_RE):
         return False
     # 403: get a fresh client_id and try once more (finished tracks are skipped, so this is cheap).
     log("! SoundCloud refused the request (403). Getting a fresh SoundCloud client ID and retrying...")
     reset_soundcloud_client_id(log)
-    lines.clear()
-    if run(cmd, log, lines):
+    if attempt(token):
         return True
-    if any(FORBIDDEN_RE.search(line) for line in lines):
+    if saw(FORBIDDEN_RE):
         for hint in SOUNDCLOUD_403_HINT:
             log(hint)
     return False
