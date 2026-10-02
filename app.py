@@ -33,10 +33,12 @@ from urllib.parse import parse_qs, quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import accounts  # noqa: E402
+import autostart  # noqa: E402
 import browser_login  # noqa: E402
 import config  # noqa: E402
 import musicdl  # noqa: E402
 import store  # noqa: E402
+import watcher  # noqa: E402
 
 HOST, PORT = config.HOST, config.PORT
 DEFAULT_OUT = config.DEFAULT_OUT
@@ -67,6 +69,50 @@ def set_job(job: dict, **fields) -> None:
     """Update a job in memory and on disk. Call with jobs_lock held."""
     job.update(fields)
     store.update_job(job["id"], **fields)
+
+
+FORMATS = {"mp3", "flac", "m4a", "opus", "ogg", "wav"}
+
+
+def queue_items(items: list[str], titles: dict | None = None, folder: str = "", fmt: str = "mp3",
+                output: str | None = None, split: bool = False) -> tuple[dict[str, int], list[int]]:
+    """Add downloads to the queue. Returns ({item: job id}, ids of newly added jobs). Items already
+    queued or downloading aren't added twice; they map to their existing job.
+    Used by the page and by the playlist watcher."""
+    titles = titles or {}
+    fmt = fmt if fmt in FORMATS else "mp3"
+    output = output or DEFAULT_OUT
+    # Songs picked from a playlist go into a folder named after it, like a whole playlist does.
+    folder = BAD_NAME.sub("", str(folder or "")).strip(" .")[:120]
+    if folder:
+        source = musicdl.classify(items[0]).source if items else ""
+        sub = ("SoundCloud" if source == "soundcloud" else "Spotify") if split else ""
+        output = str(Path(output, sub, folder)) if sub else str(Path(output, folder))
+        split = False
+    ids: dict[str, int] = {}
+    added = []
+    with jobs_lock:
+        active = {j["input"]: j["id"] for j in jobs.values() if j["status"] in {"queued", "running"}}
+        for item in dict.fromkeys(items):
+            if item in active:
+                ids[item] = active[item]
+                continue
+            c = musicdl.classify(item)
+            title = titles.get(item)
+            job = {
+                "input": item, "title": str(title)[:200] if title else None,
+                "source": c.source, "kind": c.kind,
+                "format": fmt, "output": output, "split": split, "status": "queued",
+                "done": 0, "total": None, "log": [],
+                "added": time.time(), "started": None, "finished": None,
+            }
+            job["id"] = store.insert_job(job)
+            jobs[job["id"]] = job
+            ids[item] = job["id"]
+            added.append(job["id"])
+    for jid in added:
+        work.put(jid)
+    return ids, added
 
 
 def load_jobs() -> None:
@@ -133,6 +179,7 @@ def worker() -> None:
         with jobs_lock:
             set_job(job, status="done" if ok else "failed", finished=time.time(),
                     log=job["log"], done=job["done"], total=job["total"])
+        watcher.job_finished(job["id"], "done" if ok else "failed")
 
 
 # --------------------------------------------------------------------------- #
@@ -248,6 +295,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = url.path.strip("/").split("/")
         if len(parts) == 3 and parts[0] == "auth" and parts[1] in SERVICES:
             self._auth(parts[1], parts[2], {k: v[0] for k, v in parse_qs(url.query).items()})
+        elif url.path == "/api/watches":
+            self._json(watcher.summary() | {"autostart": autostart.status()})
         elif url.path == "/api/accounts/browser-login":
             self._json(browser_login.status())
         elif url.path == "/api/accounts":
@@ -302,6 +351,32 @@ class Handler(BaseHTTPRequestHandler):
         except accounts.AuthError as exc:
             self._redirect(f"/?auth_error={quote(str(exc))}&service={service}")
 
+    def _watches(self, path: str, body: dict) -> None:
+        try:
+            wid = int(body.get("id") or 0)
+            if path == "/api/watches":
+                watcher.add(str(body.get("service", "")), str(body.get("kind", "")), str(body.get("listId") or ""),
+                            str(body.get("input", "")), str(body.get("name") or "Playlist"),
+                            body.get("format") if body.get("format") in FORMATS else "mp3",
+                            str(body.get("output") or DEFAULT_OUT), bool(body.get("split")))
+            elif path == "/api/watches/remove":
+                watcher.remove(wid)
+            elif path == "/api/watches/check":
+                watcher.check_soon(wid)
+            elif path == "/api/watches/retry":
+                watcher.retry_failed(wid)
+            elif path == "/api/watches/interval":
+                watcher.set_interval_hours(float(body.get("hours") or watcher.DEFAULT_INTERVAL_HOURS))
+            elif path == "/api/autostart":
+                (autostart.enable if body.get("enabled") else autostart.disable)()
+            else:
+                self._send(404, b"not found", "text/plain")
+                return
+        except (ValueError, OSError) as exc:
+            self._json({"error": str(exc)}, 400)
+            return
+        self._json(watcher.summary() | {"autostart": autostart.status()})
+
     def do_POST(self):
         if not self._host_ok():
             return
@@ -310,7 +385,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "Expected JSON."}, 415)
             return
         body = self._body()
-        if self.path == "/api/accounts/browser-login":
+        if self.path.startswith("/api/watches") or self.path == "/api/autostart":
+            self._watches(self.path, body)
+        elif self.path == "/api/accounts/browser-login":
             if body.get("cancel"):
                 browser_login.cancel()
                 self._json(browser_login.status())
@@ -339,50 +416,22 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/jobs":
             items = [str(i).strip() for i in body.get("items", []) if str(i).strip()]
             titles = body.get("titles") if isinstance(body.get("titles"), dict) else {}
-            fmt = body.get("format", "mp3")
-            if fmt not in {"mp3", "flac", "m4a", "opus", "ogg", "wav"}:
-                fmt = "mp3"
-            output = body.get("output") or DEFAULT_OUT
-            split = bool(body.get("split", False))
-            # Songs picked from a playlist go into a folder named after it, like a whole playlist does.
-            folder = BAD_NAME.sub("", str(body.get("folder") or "")).strip(" .")[:120]
-            if folder:
-                source = musicdl.classify(items[0]).source if items else ""
-                sub = ("SoundCloud" if source == "soundcloud" else "Spotify") if split else ""
-                output = str(Path(output, sub, folder)) if sub else str(Path(output, folder))
-                split = False
-            added = []
-            with jobs_lock:
-                active = {j["input"] for j in jobs.values() if j["status"] in {"queued", "running"}}
-                for item in dict.fromkeys(items):
-                    if item in active:
-                        continue
-                    c = musicdl.classify(item)
-                    title = titles.get(item)
-                    job = {
-                        "input": item, "title": str(title)[:200] if title else None,
-                        "source": c.source, "kind": c.kind,
-                        "format": fmt, "output": output, "split": split, "status": "queued",
-                        "done": 0, "total": None, "log": [],
-                        "added": time.time(), "started": None, "finished": None,
-                    }
-                    job["id"] = store.insert_job(job)
-                    jobs[job["id"]] = job
-                    added.append(job["id"])
-            for jid in added:
-                work.put(jid)
+            _, added = queue_items(items, titles, str(body.get("folder") or ""), body.get("format", "mp3"),
+                                   body.get("output") or DEFAULT_OUT, bool(body.get("split", False)))
             self._json({"added": added})
         elif self.path == "/api/cancel":
             with jobs_lock:
                 j = jobs.get(int(body.get("id", 0)))
                 if j and j["status"] == "queued":
                     set_job(j, status="cancelled")
+                    watcher.job_finished(j["id"], "cancelled")
             self._json({"ok": True})
         elif self.path == "/api/retry":
             with jobs_lock:
                 j = jobs.get(int(body.get("id", 0)))
                 if j and j["status"] in {"failed", "cancelled"}:
                     set_job(j, status="queued", done=0, total=None, log=[], started=None, finished=None)
+                    watcher.job_finished(j["id"], "queued")
                     work.put(j["id"])
             self._json({"ok": True})
         elif self.path == "/api/clear":
@@ -538,6 +587,13 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
 .sheet p{margin:8px 0 0;font-size:13px;color:var(--muted)}
 .lib.open{cursor:pointer}
 .foot.picks{align-items:center;flex-wrap:wrap}
+.mini-select{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:3px 6px;font:inherit;font-size:13px}
+.watch{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px 16px;margin-bottom:10px}
+.watch .meta{margin-top:6px}
+.watch .werr{color:var(--bad);font-size:12px;margin-top:6px}
+.watch ul{margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--muted)}
+.watch .btns{display:flex;gap:6px;flex-wrap:wrap}
+button.watching{background:var(--ok);color:#fff}
 .bw{display:flex;align-items:center;gap:14px;padding:18px;font-size:14px}
 .bw .disc{width:40px;height:40px;margin:0;flex:0 0 auto}
 .grow{flex:1}
@@ -591,6 +647,15 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
     <button class="ghost small" id="openBtn" type="button">Open</button>
   </div>
   <label class="check"><input type="checkbox" id="split"> Sort into Spotify / SoundCloud subfolders</label>
+
+  <section id="watchBox" hidden>
+    <div class="qhead">
+      <h2>Watching</h2>
+      <label class="stats">Check for new songs every <select id="watchEvery" class="mini-select"></select></label>
+    </div>
+    <div id="watchList"></div>
+    <label class="check"><input type="checkbox" id="autoStart"> <span id="autoStartLabel">Start this app in the background when I log in, so new songs download even when this page is closed</span></label>
+  </section>
 
   <div class="qhead">
     <h2>Queue</h2>
@@ -998,12 +1063,17 @@ function renderLibrary(){
     const thumb = it.image ? `<img class="thumb" src="${esc(it.image)}" alt="" loading="lazy">` : `<span class="thumb ${it.kind === "liked" ? "liked" : ""}"></span>`;
     const bits = [it.count != null ? `${it.count} track${it.count === 1 ? "" : "s"}` : "", it.owner ? "by " + esc(it.owner) : ""].filter(Boolean).join(" · ");
     return `<div class="lib open" data-open="${i}" title="Choose songs">${thumb}<div class="txt"><b>${esc(it.name)}</b><small>${bits}</small></div>
-      <button class="ghost small" data-open="${i}">Choose songs</button><button class="small" data-all="${i}">Download all</button></div>`;
+      <button class="ghost small" data-open="${i}">Choose songs</button>
+      <button class="small ${watchedKey(it) ? "watching" : "ghost"}" data-watch="${i}" title="Check this playlist every ${watchState.intervalHours || 12} hours and download new songs automatically">${watchedKey(it) ? "Watching" : "Watch"}</button>
+      <button class="small" data-all="${i}">Download all</button></div>`;
   }).join("") || `<div class="none">${libItems.length ? "No matches." : "Nothing here yet."}</div>`;
   $("#libList").querySelectorAll("[data-all]").forEach(b => b.onclick = e => {
     e.stopPropagation();
     const it = libItems[+b.dataset.all]; add([it.input], {[it.input]: it.name});
     b.textContent = "Added"; b.disabled = true;
+  });
+  $("#libList").querySelectorAll("[data-watch]").forEach(b => b.onclick = e => {
+    e.stopPropagation(); toggleWatch(libItems[+b.dataset.watch]);
   });
   $("#libList").querySelectorAll(".lib[data-open], button[data-open]").forEach(el => el.onclick = e => {
     e.stopPropagation(); openTracks(libItems[+el.dataset.open]);
@@ -1074,6 +1144,7 @@ $("#libBack").onclick = showLists;
 
 async function openLibrary(service){
   libSvc = service; libAcct = accts.find(x => x.service === service); libItems = [];
+  loadWatches();
   showLists();
   $("#libList").innerHTML = `<div class="none">Loading...</div>`;
   $("#libModal").classList.add("show");
@@ -1094,6 +1165,80 @@ $("#libFilter").addEventListener("input", renderLibrary);
 })();
 loadAccounts();
 
+/* watched playlists: checked on a schedule, new songs queued automatically (watcher.py) */
+let watchState = {watches: [], intervalHours: 12, choices: [], autostart: {}}, watchSig = "";
+const openFails = new Set();
+const watchedKey = it => watchState.watches.find(w => w.service === libSvc && w.input === it.input);
+function ago(t){
+  if (!t) return "never";
+  const s = Math.round(Date.now() / 1000 - t), a = Math.abs(s);
+  const txt = a < 90 ? "a minute" : a < 5400 ? Math.round(a / 60) + " min" : a < 129600 ? Math.round(a / 3600) + " h" : Math.round(a / 86400) + " days";
+  return s >= 0 ? txt + " ago" : "in " + txt;
+}
+async function watchPost(path, body){
+  const d = await (await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)})).json();
+  if (d.error){ toast(d.error, 5000); return; }
+  watchState = d; renderWatches(true); if ($("#libModal").classList.contains("show") && !openList) renderLibrary();
+}
+async function toggleWatch(it){
+  const w = watchedKey(it);
+  if (w){
+    if (!confirm(`Stop watching "${it.name}"? Songs already downloaded stay where they are.`)) return;
+    await watchPost("/api/watches/remove", {id: w.id}); toast(`Stopped watching ${it.name}`); return;
+  }
+  await watchPost("/api/watches", {service: libSvc, kind: it.kind, listId: it.id || "", input: it.input, name: it.name,
+    format: $("#format").value, output: outDir, split: $("#split").checked});
+  toast(`Watching ${it.name}: songs you don't have yet will download now, then new ones every ${watchState.intervalHours} h`, 5000);
+  setTimeout(() => { loadWatches(); refresh(); }, 1500);   // show the first check's result straight away
+}
+async function loadWatches(){
+  try { watchState = await (await fetch("/api/watches")).json(); renderWatches(false); } catch {}
+}
+function renderWatches(force){
+  const sig = JSON.stringify(watchState) + Math.floor(Date.now() / 60000);   // re-render at least each minute for "x min ago"
+  if (!force && sig === watchSig) return; watchSig = sig;
+  const ws = watchState.watches || [];
+  $("#watchBox").hidden = !ws.length;
+  const sel = $("#watchEvery");
+  if (document.activeElement !== sel){
+    sel.innerHTML = (watchState.choices || []).map(h => `<option value="${h}">${h === 168 ? "week" : h + (h === 1 ? " hour" : " hours")}</option>`).join("");
+    sel.value = String(watchState.intervalHours);
+  }
+  const auto = watchState.autostart || {};
+  $("#autoStart").checked = !!auto.enabled;
+  $("#autoStartLabel").textContent = `Start this app in the background when I log in${auto.system === "Windows" ? " to Windows" : ""}, so new songs download even when this page is closed`;
+  $("#watchList").innerHTML = ws.map(w => {
+    const bits = [`${w.songs} song${w.songs === 1 ? "" : "s"} seen`, w.downloaded ? `${w.downloaded} downloaded` : "",
+      w.pending ? `${w.pending} waiting` : "", w.failed.length ? `${w.failed.length} failed` : "",
+      w.checking ? "checking now..." : w.last_checked ? `checked ${ago(w.last_checked)}` : "",
+      w.checking ? "" : (w.next_check || 0) * 1000 <= Date.now() ? "checking soon" : `next ${ago(w.next_check)}`].filter(Boolean).join(" · ");
+    const fails = w.failed.length ? `<details data-w="${w.id}" ${openFails.has(w.id) ? "open" : ""}><summary>${w.failed.length} song${w.failed.length === 1 ? "" : "s"} didn't download. These aren't retried automatically.</summary>
+      <ul>${w.failed.map(f => `<li>${esc(f.title || f.song)}${f.status === "cancelled" ? " (cancelled)" : ""}</li>`).join("")}</ul></details>` : "";
+    return `<div class="watch">
+      <div class="row"><span class="badge b-${w.service}">${w.service}</span><span class="title" title="Saving to ${esc(w.output)}">${esc(w.name)}</span>
+        <div class="btns"><button class="ghost small" data-wcheck="${w.id}" ${w.checking ? "disabled" : ""}>Check now</button>
+        ${w.failed.length ? `<button class="ghost small" data-wretry="${w.id}">Retry failed (${w.failed.length})</button>` : ""}
+        <button class="ghost small" data-wstop="${w.id}">Stop</button></div></div>
+      <div class="meta"><span>${bits}${w.last_new ? ` · last check found ${w.last_new} new` : ""}</span></div>
+      ${w.last_error ? `<div class="werr">Last check failed: ${esc(w.last_error)}. Trying again ${ago(w.next_check)}.</div>` : ""}
+      ${fails}</div>`;
+  }).join("");
+  $("#watchList").querySelectorAll("details[data-w]").forEach(d => d.addEventListener("toggle", () => {
+    d.open ? openFails.add(+d.dataset.w) : openFails.delete(+d.dataset.w); }));
+  $("#watchList").querySelectorAll("[data-wcheck]").forEach(b => b.onclick = () => {
+    watchPost("/api/watches/check", {id: +b.dataset.wcheck}); toast("Checking for new songs...");
+    setTimeout(() => { loadWatches(); refresh(); }, 1500);
+  });
+  $("#watchList").querySelectorAll("[data-wretry]").forEach(b => b.onclick = () => { watchPost("/api/watches/retry", {id: +b.dataset.wretry}); toast("Trying the failed songs again"); });
+  $("#watchList").querySelectorAll("[data-wstop]").forEach(b => b.onclick = () => {
+    const w = ws.find(x => x.id === +b.dataset.wstop);
+    if (confirm(`Stop watching "${w.name}"? Songs already downloaded stay where they are.`)) watchPost("/api/watches/remove", {id: w.id});
+  });
+}
+$("#watchEvery").onchange = () => { watchPost("/api/watches/interval", {hours: +$("#watchEvery").value}); toast("Saved"); };
+$("#autoStart").onchange = () => watchPost("/api/autostart", {enabled: $("#autoStart").checked});
+loadWatches(); setInterval(loadWatches, 5000);
+
 async function refresh(){
   try { render(await (await fetch("/api/state")).json()); }
   catch { $("#stats").textContent = "App not running. Start it with: python app.py"; }
@@ -1111,25 +1256,56 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = platform.system() != "Windows"
 
 
+def already_running(url: str) -> bool:
+    """Is a copy of this app already answering at `url`?"""
+    from urllib.request import urlopen  # noqa: PLC0415
+    try:
+        with urlopen(url + "/api/watches", timeout=3) as resp:
+            return "watches" in json.loads(resp.read() or b"{}")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main() -> None:
+    # --background: started at login (see autostart.py). No browser tab; output goes to a log file.
+    background = "--background" in sys.argv[1:]
+    if background or sys.stdout is None:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        logf = open(config.DATA_DIR / "app.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+        sys.stdout = sys.stderr = logf
+        print(f"\n=== started {time.strftime('%Y-%m-%d %H:%M:%S')} (background) ===")
     store.connect()
-    load_jobs()
     url = config.base_url()
     try:
         server = Server((HOST, PORT), Handler)
     except OSError as exc:
+        if already_running(url):
+            # Typically: it was started in the background at login. Just show it.
+            print(f"Drop & Download is already running at {url}")
+            if not background:
+                webbrowser.open(url)
+            return
         print(f"! Can't start on port {PORT}: {exc}")
-        print(f"  Another copy of the app is probably still running at {url}. Close it (Ctrl+C in its")
-        print("  terminal) and start again, or set MUSICDL_PORT in .env to use a different port.")
+        print(f"  Another program is using port {PORT}. Close it, or set MUSICDL_PORT in .env")
+        print("  to use a different port.")
         sys.exit(1)
+    load_jobs()
     threading.Thread(target=worker, daemon=True).start()
+    watcher.start(lambda items, titles, folder, fmt, output, split:
+                  queue_items(items, titles, folder, fmt, output, split)[0])
     print(f"Drop & Download running at {url}  (Ctrl+C to stop)")
     print(f"Saved data: {config.DB_PATH}")
     for a in accounts.status():
         state = (f"connected as {a['displayName']}" if a["connected"]
-                 else "ready to log in" if a["loginConfigured"] else "login needs a one-time setup (see the app)")
+                 else "ready to log in" if a["loginConfigured"] or a.get("browserLogin")
+                 else "login needs a one-time setup (see the app)")
         print(f"{a['name']}: {state}")
-    threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    watching = len(store.list_watches())
+    if watching:
+        print(f"Watching {watching} playlist{'s' if watching != 1 else ''} for new songs "
+              f"(every {watcher.interval_hours():g} hours)")
+    if not background:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

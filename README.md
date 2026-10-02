@@ -84,6 +84,28 @@ Logins stay connected across restarts; tokens are refreshed automatically. **Dis
 the saved login. The command line uses connected accounts too (`--no-account` to skip), and
 `python musicdl.py spotify:saved` downloads your Spotify Liked Songs.
 
+## Watch playlists (automatic downloads)
+
+In **Your library**, click **Watch** on a playlist (or Liked Songs / Likes). The app then:
+
+1. Downloads every song in it you don't have yet, into a folder named after the playlist.
+2. Checks it again every 12 hours (change it under **Watching** on the main page) and downloads
+   only the songs that were added since.
+
+Songs whose download **failed** are remembered and **not retried automatically**, so a song that
+can't be found doesn't get attempted every 12 hours. They're listed under the playlist in
+**Watching**; press **Retry failed** (or Retry on the download) when you want another go.
+Songs you already have on disk are skipped by the downloaders, so nothing downloads twice.
+
+Checks only happen while the app is running. Tick **Start this app in the background when I log
+in** and it starts quietly at login (no window or browser tab; output goes to `~/.musicdl/app.log`),
+so new songs download while you're away from the desk, as long as the computer is on. If it was
+off at check time, the check runs as soon as the app starts. Opening `python app.py` while the
+background copy is running just opens the page of the running one.
+
+Private playlists need the account to stay connected; if a login needs renewing, the playlist
+shows the error and is checked again hourly until you log in again.
+
 ## How it works
 
 ```
@@ -98,7 +120,9 @@ browser UI ──HTTP──> app.py ──> musicdl.py ──> spotDL / scdl (do
 | `musicdl.py`  | Classifies links and runs spotDL / scdl (also the CLI)                  |
 | `accounts.py` | OAuth 2 + PKCE login, token refresh, listing your playlists / likes     |
 | `browser_login.py` | SoundCloud login window (Playwright) that captures the website login |
-| `store.py`    | SQLite persistence: `accounts` (logins), `jobs` (queue + history), `settings` (setup entered in the app) |
+| `watcher.py`  | Re-checks watched playlists on a schedule and queues their new songs    |
+| `autostart.py`| "Start in the background when I log in" (Windows / macOS / Linux)       |
+| `store.py`    | SQLite persistence: `accounts` (logins), `jobs` (queue + history), `settings`, `watches` + `watch_songs` (watched playlists and every song seen, with its outcome) |
 | `config.py`   | Reads settings from the environment / `.env`                            |
 
 **Persistent data.** Everything the app needs to remember lives in one SQLite file,
