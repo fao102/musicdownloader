@@ -107,9 +107,26 @@ def _api(service: str, path: str, token: str, base: str | None = None) -> dict:
 # --------------------------------------------------------------------------- #
 
 def client_credentials(service: str) -> tuple[str, str]:
+    """App credentials from .env / the environment, else the ones entered in the app's setup box."""
     if service == "spotify":
-        return config.SPOTIFY_CLIENT_ID, config.SPOTIFY_CLIENT_SECRET
-    return config.SOUNDCLOUD_CLIENT_ID, config.SOUNDCLOUD_CLIENT_SECRET
+        cid, secret = config.SPOTIFY_CLIENT_ID, config.SPOTIFY_CLIENT_SECRET
+    else:
+        cid, secret = config.SOUNDCLOUD_CLIENT_ID, config.SOUNDCLOUD_CLIENT_SECRET
+    return (cid or store.get_setting(f"{service}_client_id"),
+            secret or store.get_setting(f"{service}_client_secret"))
+
+
+def save_client_credentials(service: str, client_id: str, client_secret: str = "") -> None:
+    """Save app credentials typed into the setup box (used when .env doesn't set them)."""
+    if service not in PROVIDERS:
+        raise AuthError("Unknown service.")
+    client_id, client_secret = client_id.strip(), client_secret.strip()
+    if not client_id or any(c.isspace() for c in client_id + client_secret):
+        raise AuthError("Please paste a valid Client ID.")
+    if service == "soundcloud" and not client_secret:
+        raise AuthError("SoundCloud also needs the Client Secret.")
+    store.set_setting(f"{service}_client_id", client_id)
+    store.set_setting(f"{service}_client_secret", client_secret)
 
 
 def login_configured(service: str) -> bool:
@@ -124,6 +141,7 @@ def _public(service: str, acc: dict | None) -> dict:
         "service": service,
         "name": p["name"],
         "loginConfigured": login_configured(service),
+        "needsSecret": service == "soundcloud",
         "tokenPaste": service == "soundcloud",
         "redirectUri": config.redirect_uri(service),
         "setup": p["setup"].format(redirect=config.redirect_uri(service)),

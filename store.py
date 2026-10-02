@@ -4,6 +4,7 @@ store.py - persistent storage (SQLite, Python standard library only).
 One file, by default ~/.musicdl/musicdl.db (set MUSICDL_DATA to move it), holds:
   * accounts - connected Spotify / SoundCloud logins (tokens + profile info)
   * jobs     - the download queue and history, so it survives restarts
+  * settings - values entered in the app (e.g. your Spotify Client ID), so no .env editing is needed
 
 The file lives outside the project folder so it never ends up in git, and on Mac/Linux
 it is created readable by your user only, because it contains login tokens.
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -57,6 +58,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished  REAL
 );
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
+
+CREATE TABLE IF NOT EXISTS settings (        -- added in schema version 2
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 JOB_FIELDS = ("input", "title", "source", "kind", "format", "output", "split", "status",
@@ -161,6 +167,24 @@ def update_tokens(service: str, access_token: str, refresh_token: str | None,
 def delete_account(service: str) -> None:
     with _lock:
         _db().execute("DELETE FROM accounts WHERE service=?", (service,))
+
+
+# --------------------------------------------------------------------------- #
+# Settings
+# --------------------------------------------------------------------------- #
+
+def get_setting(key: str, default: str = "") -> str:
+    with _lock:
+        row = _db().execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    with _lock:
+        if value:
+            _db().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+        else:
+            _db().execute("DELETE FROM settings WHERE key=?", (key,))
 
 
 # --------------------------------------------------------------------------- #
