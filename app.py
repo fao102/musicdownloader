@@ -248,6 +248,15 @@ class Handler(BaseHTTPRequestHandler):
             self._auth(parts[1], parts[2], {k: v[0] for k, v in parse_qs(url.query).items()})
         elif url.path == "/api/accounts":
             self._json({"accounts": accounts.status()})
+        elif url.path == "/api/library/tracks":
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            if q.get("service") not in SERVICES or q.get("kind") not in {"liked", "playlist", "uploads"}:
+                self._json({"error": "Unknown library entry."}, 400)
+                return
+            try:
+                self._json({"tracks": accounts.library_tracks(q["service"], q["kind"], q.get("id", ""))})
+            except accounts.AuthError as exc:
+                self._json({"error": str(exc)}, 400)
         elif url.path == "/api/library":
             service = parse_qs(url.query).get("service", [""])[0]
             if service not in SERVICES:
@@ -323,6 +332,13 @@ class Handler(BaseHTTPRequestHandler):
                 fmt = "mp3"
             output = body.get("output") or DEFAULT_OUT
             split = bool(body.get("split", False))
+            # Songs picked from a playlist go into a folder named after it, like a whole playlist does.
+            folder = BAD_NAME.sub("", str(body.get("folder") or "")).strip(" .")[:120]
+            if folder:
+                source = musicdl.classify(items[0]).source if items else ""
+                sub = ("SoundCloud" if source == "soundcloud" else "Spotify") if split else ""
+                output = str(Path(output, sub, folder)) if sub else str(Path(output, folder))
+                split = False
             added = []
             with jobs_lock:
                 active = {j["input"] for j in jobs.values() if j["status"] in {"queued", "running"}}
@@ -412,6 +428,7 @@ PAGE = r"""<!doctype html>
   }
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Space Grotesk",system-ui,sans-serif;min-height:100vh}
 .wrap{max-width:860px;margin:0 auto;padding:32px 16px 80px}
 header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:20px}
@@ -507,6 +524,19 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
 .lib .txt b{display:block;font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lib .txt small{color:var(--muted);font-size:12px}
 .sheet p{margin:8px 0 0;font-size:13px;color:var(--muted)}
+.lib.open{cursor:pointer}
+.foot.picks{align-items:center;flex-wrap:wrap}
+.grow{flex:1}
+.trk{display:flex;align-items:center;gap:10px;padding:6px 12px;border-radius:10px;cursor:pointer;user-select:none}
+.trk:hover{background:var(--bg)}
+.trk.sel{background:var(--drop)}
+.trk input{accent-color:var(--accent);width:16px;height:16px;flex:0 0 auto;pointer-events:none}
+.trk .num{color:var(--muted);font-size:12px;width:28px;text-align:right;flex:0 0 auto}
+.trk .thumb{width:34px;height:34px;border-radius:5px;background:var(--line);flex:0 0 auto;object-fit:cover}
+.trk .txt{flex:1;min-width:0}
+.trk .txt b{display:block;font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trk .txt small{display:block;color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trk .dur{color:var(--muted);font-size:12px;flex:0 0 auto;font-variant-numeric:tabular-nums}
 .setup ol{margin:4px 0;padding:0 14px 0 32px;font-size:14px;line-height:1.6}
 .setup li{margin:6px 0}
 .setup a{color:var(--accent)}
@@ -576,13 +606,19 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
 <div class="modal" id="libModal">
   <div class="sheet" role="dialog" aria-label="Your library">
     <div class="top">
-      <h3 id="libTitle">Your library</h3>
+      <div class="row"><button class="ghost small" type="button" id="libBack" hidden>&larr; Back</button><h3 id="libTitle">Your library</h3></div>
       <div class="crumb" id="libSub"></div>
       <input class="libfilter" id="libFilter" placeholder="Filter playlists" autocomplete="off">
     </div>
     <div class="dirs" id="libList"></div>
     <div class="err" id="libErr"></div>
-    <div class="foot"><button class="ghost" type="button" data-close>Close</button></div>
+    <div class="foot" id="libFoot"><button class="ghost" type="button" data-close>Close</button></div>
+    <div class="foot picks" id="pickFoot" hidden>
+      <label class="check" style="margin:0"><input type="checkbox" id="pickAll"> <span id="pickAllLabel">Select all</span></label>
+      <span class="grow"></span>
+      <button class="ghost" type="button" id="pickWhole">Download all</button>
+      <button type="button" id="pickGo" disabled>Download selected</button>
+    </div>
   </div>
 </div>
 <div class="modal" id="setupModal">
@@ -636,10 +672,10 @@ function extract(text, allowSearch){
   return text.split(/\n|;/).map(s => s.trim()).filter(Boolean);
 }
 
-async function add(items, titles){
+async function add(items, titles, folder){
   if (!items.length){ toast("No Spotify or SoundCloud links found"); return; }
   const r = await fetch("/api/jobs", {method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({items, titles: titles || {}, format: $("#format").value, output: outDir, split: $("#split").checked})});
+    body: JSON.stringify({items, titles: titles || {}, folder: folder || "", format: $("#format").value, output: outDir, split: $("#split").checked})});
   const d = await r.json();
   toast(d.added.length ? `Added ${d.added.length} to the queue` : "Already in the queue");
   refresh();
@@ -867,30 +903,110 @@ async function saveToken(){
 $("#tokSave").onclick = saveToken;
 $("#tokInput").addEventListener("keydown", e => { if (e.key === "Enter"){ e.preventDefault(); saveToken(); } });
 
-let libItems = [];
+/* library: playlists -> songs in a playlist */
+let libItems = [], libSvc = "", libAcct = null;
+let openList = null, tracks = [], picked = new Set(), lastClick = -1, trackReq = 0;
+const fmtDur = sec => sec ? `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}` : "";
+const filterText = () => $("#libFilter").value.trim().toLowerCase();
+
+function showLists(){
+  openList = null; trackReq++;
+  $("#libBack").hidden = true; $("#pickFoot").hidden = true; $("#libFoot").hidden = false;
+  $("#libTitle").textContent = `Your ${libAcct.name} library`; $("#libSub").textContent = libAcct.displayName;
+  $("#libFilter").placeholder = "Filter playlists"; $("#libFilter").value = ""; $("#libErr").textContent = "";
+  renderLibrary();
+}
 function renderLibrary(){
-  const q = $("#libFilter").value.trim().toLowerCase();
+  if (openList) return renderTracks();
+  const q = filterText();
   const shown = libItems.map((it, i) => [it, i]).filter(([it]) => !q || it.name.toLowerCase().includes(q) || (it.owner || "").toLowerCase().includes(q));
   $("#libList").innerHTML = shown.map(([it, i]) => {
     const thumb = it.image ? `<img class="thumb" src="${esc(it.image)}" alt="" loading="lazy">` : `<span class="thumb ${it.kind === "liked" ? "liked" : ""}"></span>`;
     const bits = [it.count != null ? `${it.count} track${it.count === 1 ? "" : "s"}` : "", it.owner ? "by " + esc(it.owner) : ""].filter(Boolean).join(" · ");
-    return `<div class="lib">${thumb}<div class="txt"><b>${esc(it.name)}</b><small>${bits}</small></div><button class="small" data-i="${i}">Download</button></div>`;
+    return `<div class="lib open" data-open="${i}" title="Choose songs">${thumb}<div class="txt"><b>${esc(it.name)}</b><small>${bits}</small></div>
+      <button class="ghost small" data-open="${i}">Choose songs</button><button class="small" data-all="${i}">Download all</button></div>`;
   }).join("") || `<div class="none">${libItems.length ? "No matches." : "Nothing here yet."}</div>`;
-  $("#libList").querySelectorAll("button[data-i]").forEach(b => b.onclick = () => {
-    const it = libItems[+b.dataset.i]; add([it.input], {[it.input]: it.name});
+  $("#libList").querySelectorAll("[data-all]").forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    const it = libItems[+b.dataset.all]; add([it.input], {[it.input]: it.name});
     b.textContent = "Added"; b.disabled = true;
   });
+  $("#libList").querySelectorAll(".lib[data-open], button[data-open]").forEach(el => el.onclick = e => {
+    e.stopPropagation(); openTracks(libItems[+el.dataset.open]);
+  });
 }
+
+async function openTracks(it){
+  openList = it; tracks = []; picked = new Set(); lastClick = -1;
+  const req = ++trackReq;
+  $("#libBack").hidden = false; $("#libFoot").hidden = true; $("#pickFoot").hidden = false;
+  $("#libTitle").textContent = it.name; $("#libSub").textContent = "Loading songs...";
+  $("#libFilter").placeholder = "Filter songs"; $("#libFilter").value = ""; $("#libErr").textContent = "";
+  $("#libList").innerHTML = `<div class="none">Loading songs...</div>`; updatePicks();
+  try {
+    const qs = new URLSearchParams({service: libSvc, kind: it.kind === "uploads" ? "uploads" : it.kind === "liked" ? "liked" : "playlist", id: it.id || ""});
+    const d = await (await fetch("/api/library/tracks?" + qs)).json();
+    if (req !== trackReq) return;              // user went back / opened another list meanwhile
+    if (d.error){ $("#libErr").textContent = d.error; $("#libList").innerHTML = ""; $("#libSub").textContent = ""; return; }
+    tracks = d.tracks;
+    $("#libSub").textContent = `${tracks.length} song${tracks.length === 1 ? "" : "s"} · click to select, shift-click for a range`;
+    renderTracks();
+  } catch {
+    if (req === trackReq){ $("#libErr").textContent = "Couldn't load the songs."; $("#libList").innerHTML = ""; }
+  }
+}
+function visibleTracks(){
+  const q = filterText();
+  return tracks.map((t, i) => [t, i]).filter(([t]) => !q || t.name.toLowerCase().includes(q) || (t.artist || "").toLowerCase().includes(q));
+}
+function renderTracks(){
+  const shown = visibleTracks();
+  $("#libList").innerHTML = shown.map(([t, i]) => {
+    const thumb = t.image ? `<img class="thumb" src="${esc(t.image)}" alt="" loading="lazy">` : `<span class="thumb"></span>`;
+    return `<div class="trk ${picked.has(i) ? "sel" : ""}" data-t="${i}"><input type="checkbox" tabindex="-1" ${picked.has(i) ? "checked" : ""}>
+      <span class="num">${i + 1}</span>${thumb}<div class="txt"><b>${esc(t.name)}</b><small>${esc(t.artist || "")}</small></div><span class="dur">${fmtDur(t.duration)}</span></div>`;
+  }).join("") || `<div class="none">${tracks.length ? "No matches." : "No songs in here."}</div>`;
+  $("#libList").querySelectorAll(".trk").forEach(el => el.onclick = e => {
+    const i = +el.dataset.t, on = !picked.has(i);
+    if (e.shiftKey && lastClick >= 0){
+      // select / unselect everything between the last click and this one (among visible songs)
+      const order = shown.map(([, j]) => j), a = order.indexOf(lastClick), b = order.indexOf(i);
+      if (a >= 0 && b >= 0) order.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(j => on ? picked.add(j) : picked.delete(j));
+    } else on ? picked.add(i) : picked.delete(i);
+    lastClick = i; renderTracks();
+  });
+  updatePicks();
+}
+function updatePicks(){
+  const shown = visibleTracks(), n = picked.size;
+  const allOn = shown.length > 0 && shown.every(([, i]) => picked.has(i));
+  $("#pickAll").checked = allOn; $("#pickAll").indeterminate = !allOn && shown.some(([, i]) => picked.has(i));
+  $("#pickAllLabel").textContent = filterText() ? `Select ${shown.length} shown` : "Select all";
+  $("#pickGo").disabled = !n;
+  $("#pickGo").textContent = n ? `Download ${n} selected` : "Download selected";
+}
+$("#pickAll").onchange = () => {
+  const shown = visibleTracks(), on = $("#pickAll").checked;
+  shown.forEach(([, i]) => on ? picked.add(i) : picked.delete(i)); renderTracks();
+};
+$("#pickGo").onclick = async () => {
+  const chosen = [...picked].sort((a, b) => a - b).map(i => tracks[i]);
+  const titles = Object.fromEntries(chosen.map(t => [t.input, t.artist ? `${t.artist} - ${t.name}` : t.name]));
+  await add(chosen.map(t => t.input), titles, openList.name);
+  picked = new Set(); renderTracks();
+};
+$("#pickWhole").onclick = () => { add([openList.input], {[openList.input]: openList.name}); };
+$("#libBack").onclick = showLists;
+
 async function openLibrary(service){
-  const a = accts.find(x => x.service === service);
-  $("#libTitle").textContent = `Your ${a.name} library`; $("#libSub").textContent = a.displayName;
-  $("#libErr").textContent = ""; $("#libFilter").value = ""; libItems = [];
+  libSvc = service; libAcct = accts.find(x => x.service === service); libItems = [];
+  showLists();
   $("#libList").innerHTML = `<div class="none">Loading...</div>`;
   $("#libModal").classList.add("show");
   try {
     const d = await (await fetch("/api/library?service=" + service)).json();
     if (d.error){ $("#libErr").textContent = d.error; $("#libList").innerHTML = ""; loadAccounts(); return; }
-    libItems = d.items; renderLibrary();
+    libItems = d.items; if (!openList) renderLibrary();
   } catch { $("#libErr").textContent = "Couldn't load your library."; $("#libList").innerHTML = ""; }
 }
 $("#libFilter").addEventListener("input", renderLibrary);

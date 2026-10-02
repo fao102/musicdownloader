@@ -48,6 +48,10 @@ Re-running the same playlist only downloads tracks you don't already have.
 Connecting lets you download **your own** private playlists and liked songs, and browse them
 from **Your library** instead of copying links. Public links work without connecting.
 
+In **Your library**, each playlist (and Liked Songs / Likes) has **Download all**, or
+**Choose songs** to open it and tick just the tracks you want (shift-click selects a range,
+the filter box narrows long lists). Picked songs are saved into a folder named after the playlist.
+
 Click **Log in with Spotify** (or SoundCloud) at the top of the page. The first time, the app
 walks you through a one-time setup, because each service needs to know about your copy of the app:
 
