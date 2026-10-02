@@ -286,7 +286,7 @@ def reset_soundcloud_client_id(log=None) -> None:
 
 
 def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None, split: bool = True,
-                        auth_token: str | None = None) -> bool:
+                        auth_token: str | None = None, on_token_rejected=None) -> bool:
     log = log or print
     ensure_scdl_config(log)
     folder = out / "SoundCloud" if split else out
@@ -325,10 +325,11 @@ def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None
     if token and saw(TOKEN_REJECTED_RE):
         _rejected_sc_tokens.add(token)
         token = None
+        if on_token_rejected:
+            on_token_rejected()
         log("! SoundCloud refused your connected login, so scdl stopped before downloading.")
         log("  Retrying without it (public tracks don't need a login)...")
-        log("  For private tracks or likes: Disconnect SoundCloud, then connect with 'Use a token'")
-        log("  (your browser's oauth_token cookie), which is the login type scdl accepts.")
+        log("  For private tracks or likes, click 'Log in again' on the SoundCloud card.")
         if attempt(None):
             return True
     if not saw(FORBIDDEN_RE):

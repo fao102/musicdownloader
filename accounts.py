@@ -144,6 +144,7 @@ def _public(service: str, acc: dict | None) -> dict:
         "loginConfigured": login_configured(service),
         "needsSecret": service == "soundcloud",
         "tokenPaste": service == "soundcloud",
+        "browserLogin": service == "soundcloud",
         "redirectUri": config.redirect_uri(service),
         "setup": p["setup"].format(redirect=config.redirect_uri(service)),
         "connected": acc is not None,
@@ -239,7 +240,7 @@ def complete_login(service: str, params: dict[str, str]) -> dict:
     )
 
 
-def connect_with_token(service: str, token: str) -> dict:
+def connect_with_token(service: str, token: str, method: str = "token") -> dict:
     """SoundCloud fallback when you have no API app: use the `oauth_token` cookie from your browser."""
     if service != "soundcloud":
         raise AuthError("Only SoundCloud supports connecting with a pasted token.")
@@ -256,7 +257,7 @@ def connect_with_token(service: str, token: str) -> dict:
             last = exc
             continue
         profile["extra"]["api_base"] = base
-        return store.save_account(service, method="token", access_token=token, refresh_token=None,
+        return store.save_account(service, method=method, access_token=token, refresh_token=None,
                                   expires_at=None, scope=None, **profile)
     raise AuthError(f"SoundCloud didn't accept that token ({last}).")
 
@@ -327,6 +328,13 @@ def access_token(service: str) -> str | None:
         return tok["access_token"]
 
 
+def mark_needs_login(service: str) -> None:
+    """The downloader refused this account's login; show 'Log in again' on its card."""
+    acc = store.get_account(service)
+    if acc and not acc["extra"].get("needs_reconnect"):
+        _flag_reconnect(acc)
+
+
 def _flag_reconnect(acc: dict) -> None:
     extra = {**acc["extra"], "needs_reconnect": True}
     store.save_account(acc["service"], **{k: acc[k] for k in store.ACCOUNT_FIELDS if k != "extra"},
@@ -337,6 +345,13 @@ def tokens_for_downloads(log=None) -> dict[str, str | None]:
     """Tokens to hand to spotDL / scdl. Problems are logged, never fatal: public links still work."""
     out: dict[str, str | None] = {}
     for service in SERVICES:
+        acc = store.get_account(service)
+        if acc and acc["extra"].get("needs_reconnect"):
+            out[service] = None
+            if log:
+                log(f"! Your {PROVIDERS[service]['name']} login needs renewing (Log in again on its card). "
+                    "Downloading without your account.")
+            continue
         try:
             out[service] = access_token(service)
         except AuthError as exc:

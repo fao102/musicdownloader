@@ -67,10 +67,18 @@ dashboard) can log in. That's fine for a personal app.
 
 **SoundCloud**
 
-- With a SoundCloud API app: register the Redirect URI `http://127.0.0.1:8765/auth/soundcloud/callback`,
-  then click **Log in with SoundCloud** and paste its Client ID and Secret (or set them in `.env`).
-- Without one (SoundCloud rarely approves new apps): click **Use a token** and paste the
-  `oauth_token` cookie from soundcloud.com while logged in in your browser.
+Click **Log in with SoundCloud**. A separate browser window (your installed Edge or Chrome)
+opens on soundcloud.com; sign in as usual and it closes by itself. No API app or token needed.
+
+- The window uses its own profile in the app's data folder, so your normal browser isn't touched.
+  It remembers you, so logging in again later is usually instant.
+- If SoundCloud stops accepting the login, the card shows **Login needs renewing** with a
+  **Log in again** button. Until then, public tracks still download without it.
+- Google sign-in may refuse to work in a window opened by another program. Use email/password,
+  Apple or Facebook, or add a password to your SoundCloud account.
+- Needs `pip install playwright` (included in `requirements.txt`).
+- **Other ways** on the card: paste the `oauth_token` cookie yourself, or use a SoundCloud API app
+  (`SOUNDCLOUD_CLIENT_ID` / `SOUNDCLOUD_CLIENT_SECRET`), although scdl often rejects API-app logins.
 
 Logins stay connected across restarts; tokens are refreshed automatically. **Disconnect** deletes
 the saved login. The command line uses connected accounts too (`--no-account` to skip), and
@@ -89,6 +97,7 @@ browser UI ──HTTP──> app.py ──> musicdl.py ──> spotDL / scdl (do
 | `app.py`      | Local web server + page, download queue and worker                      |
 | `musicdl.py`  | Classifies links and runs spotDL / scdl (also the CLI)                  |
 | `accounts.py` | OAuth 2 + PKCE login, token refresh, listing your playlists / likes     |
+| `browser_login.py` | SoundCloud login window (Playwright) that captures the website login |
 | `store.py`    | SQLite persistence: `accounts` (logins), `jobs` (queue + history), `settings` (setup entered in the app) |
 | `config.py`   | Reads settings from the environment / `.env`                            |
 
