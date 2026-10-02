@@ -2,5 +2,9 @@
 spotdl==4.5.2
 scdl==3.0.8
 
+# "Log in with SoundCloud" opens a login window through your installed Edge/Chrome.
+# (No browser download needed; if you have neither, also run: playwright install chromium)
+playwright>=1.49
+
 # ffmpeg is also required but isn't a pip package.
 # After installing these, run once:  spotdl --download-ffmpeg

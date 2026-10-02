@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import accounts  # noqa: E402
+import browser_login  # noqa: E402
 import config  # noqa: E402
 import musicdl  # noqa: E402
 import store  # noqa: E402
@@ -121,7 +122,8 @@ def worker() -> None:
                 cmd = get_tool("scdl")
                 ok = bool(cmd) and musicdl.download_soundcloud(
                     j, cmd, out, job["format"], log=log, split=job["split"],
-                    auth_token=tokens.get("soundcloud"))
+                    auth_token=tokens.get("soundcloud"),
+                    on_token_rejected=lambda: accounts.mark_needs_login("soundcloud"))
                 if not cmd:
                     log("! scdl is not installed. Run: pip install scdl")
         except Exception as exc:  # noqa: BLE001
@@ -246,6 +248,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = url.path.strip("/").split("/")
         if len(parts) == 3 and parts[0] == "auth" and parts[1] in SERVICES:
             self._auth(parts[1], parts[2], {k: v[0] for k, v in parse_qs(url.query).items()})
+        elif url.path == "/api/accounts/browser-login":
+            self._json(browser_login.status())
         elif url.path == "/api/accounts":
             self._json({"accounts": accounts.status()})
         elif url.path == "/api/library/tracks":
@@ -306,10 +310,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "Expected JSON."}, 415)
             return
         body = self._body()
-        if self.path == "/api/accounts/disconnect":
+        if self.path == "/api/accounts/browser-login":
+            if body.get("cancel"):
+                browser_login.cancel()
+                self._json(browser_login.status())
+            else:
+                self._json(browser_login.start())
+        elif self.path == "/api/accounts/disconnect":
             service = body.get("service")
             if service in SERVICES:
                 accounts.disconnect(service)
+                if service == "soundcloud":
+                    browser_login.forget_profile()   # so the next login can be a different account
             self._json({"ok": True, "accounts": accounts.status()})
         elif self.path == "/api/accounts/setup":
             try:
@@ -526,6 +538,8 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
 .sheet p{margin:8px 0 0;font-size:13px;color:var(--muted)}
 .lib.open{cursor:pointer}
 .foot.picks{align-items:center;flex-wrap:wrap}
+.bw{display:flex;align-items:center;gap:14px;padding:18px;font-size:14px}
+.bw .disc{width:40px;height:40px;margin:0;flex:0 0 auto}
 .grow{flex:1}
 .trk{display:flex;align-items:center;gap:10px;padding:6px 12px;border-radius:10px;cursor:pointer;user-select:none}
 .trk:hover{background:var(--bg)}
@@ -638,6 +652,22 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
     </div>
   </div>
 </div>
+<div class="modal" id="bwModal">
+  <div class="sheet" role="dialog" aria-label="Log in with SoundCloud">
+    <div class="top">
+      <h3>Log in with SoundCloud</h3>
+      <p>A separate browser window opens on soundcloud.com. Sign in there as usual; it closes by itself once you're in. Your normal browser isn't touched.</p>
+    </div>
+    <div class="bw"><div class="disc" id="bwDisc"></div><div id="bwMsg">Opening a login window...</div></div>
+    <div class="err" id="bwErr"></div>
+    <div class="foot">
+      <button class="ghost" type="button" id="bwOther">Other ways</button>
+      <span class="grow"></span>
+      <button class="ghost" type="button" id="bwCancel">Cancel</button>
+      <button type="button" id="bwRetry" hidden>Try again</button>
+    </div>
+  </div>
+</div>
 <div class="modal" id="tokModal">
   <div class="sheet" role="dialog" aria-label="Connect SoundCloud with a token">
     <div class="top">
@@ -647,6 +677,8 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
     <div class="newrow"><input id="tokInput" placeholder="2-123456-..." autocomplete="off" spellcheck="false"></div>
     <div class="err" id="tokErr"></div>
     <div class="foot">
+      <button class="ghost" type="button" id="tokApp" title="For developers with a SoundCloud API app">Use an API app</button>
+      <span class="grow"></span>
       <button class="ghost" type="button" data-close>Cancel</button>
       <button type="button" id="tokSave">Connect</button>
     </div>
@@ -809,8 +841,9 @@ function renderAccounts(){
     const initial = esc((a.displayName || a.name || "?").trim().charAt(0).toUpperCase());
     if (a.connected){
       const avatar = a.avatarUrl ? `<img class="avatar" src="${esc(a.avatarUrl)}" alt="">` : `<span class="avatar">${initial}</span>`;
-      const state = a.needsReconnect ? `<span class="dot warn"></span>Login expired` : `<span class="dot on"></span>Connected${a.method === "token" ? " with token" : ""}`;
-      const fix = !a.needsReconnect ? "" : a.method === "token" ? `<button class="small" data-token="${a.service}">Paste new token</button>`
+      const state = a.needsReconnect ? `<span class="dot warn"></span>Login needs renewing` : `<span class="dot on"></span>Connected${a.method === "token" ? " with token" : ""}`;
+      const fix = !a.needsReconnect ? "" : a.browserLogin ? `<button class="small" data-browser="${a.service}">Log in again</button>`
+        : a.method === "token" ? `<button class="small" data-token="${a.service}">Paste new token</button>`
         : a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Reconnect</a>` : `<button class="small" data-setup="${a.service}">Reconnect</button>`;
       return `<div class="acct">
         <div class="row"><span class="badge ${SVC_CLASS[a.service]}">${esc(a.name)}</span>
@@ -819,10 +852,12 @@ function renderAccounts(){
           <button class="ghost small" data-disc="${a.service}">Disconnect</button></div>
       </div>`;
     }
-    const connect = a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Log in with ${esc(a.name)}</a>`
+    // SoundCloud: log in through a browser window (works for downloads); token / API app are under "Other ways".
+    const connect = a.browserLogin ? `<button class="small" data-browser="${a.service}">Log in with ${esc(a.name)}</button>`
+      : a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Log in with ${esc(a.name)}</a>`
       : `<button class="small" data-setup="${a.service}">Log in with ${esc(a.name)}</button>`;
-    const paste = a.tokenPaste ? `<button class="ghost small" data-token="${a.service}">Use a token</button>` : "";
-    const change = a.loginConfigured ? `<button class="ghost small" data-setup="${a.service}" title="Change the Client ID used to log in">Setup</button>` : "";
+    const paste = a.tokenPaste ? `<button class="ghost small" data-token="${a.service}">Other ways</button>` : "";
+    const change = a.loginConfigured && !a.browserLogin ? `<button class="ghost small" data-setup="${a.service}" title="Change the Client ID used to log in">Setup</button>` : "";
     const note = "Log in to download your private playlists and liked songs.";
     return `<div class="acct">
       <div class="row"><span class="badge ${SVC_CLASS[a.service]}">${esc(a.name)}</span>
@@ -840,7 +875,46 @@ function renderAccounts(){
   $("#accounts").querySelectorAll("[data-lib]").forEach(b => b.onclick = () => openLibrary(b.dataset.lib));
   $("#accounts").querySelectorAll("[data-token]").forEach(b => b.onclick = openToken);
   $("#accounts").querySelectorAll("[data-setup]").forEach(b => b.onclick = () => openSetup(b.dataset.setup));
+  $("#accounts").querySelectorAll("[data-browser]").forEach(b => b.onclick = startBrowserLogin);
 }
+
+/* SoundCloud login through a real browser window (browser_login.py) */
+let bwTimer = null;
+function showBw(st){
+  const running = st.state === "running";
+  $("#bwMsg").textContent = st.message || "";
+  $("#bwDisc").classList.toggle("running-spin", running);
+  $("#bwErr").textContent = st.state === "error" ? "Couldn't log in." : "";
+  $("#bwRetry").hidden = running || !st.available;
+  $("#bwCancel").textContent = running ? "Cancel" : "Close";
+}
+async function startBrowserLogin(){
+  $("#bwModal").classList.add("show");
+  showBw({state: "running", message: "Opening a login window...", available: true});
+  let st;
+  try { st = await (await fetch("/api/accounts/browser-login", {method:"POST", headers:{"Content-Type":"application/json"}, body: "{}"})).json(); }
+  catch { st = {state: "error", message: "The app isn't responding.", available: true}; }
+  showBw(st); pollBrowserLogin(st);
+}
+function pollBrowserLogin(st){
+  clearTimeout(bwTimer);
+  if (st.state === "done"){
+    $("#bwModal").classList.remove("show"); loadAccounts();
+    toast("Connected SoundCloud" + (st.displayName ? " as " + st.displayName : "")); return;
+  }
+  if (st.state !== "running") return;   // keeps polling if the dialog is dismissed, so the card still updates
+  bwTimer = setTimeout(async () => {
+    try { const s = await (await fetch("/api/accounts/browser-login")).json(); showBw(s); pollBrowserLogin(s); }
+    catch { pollBrowserLogin(st); }
+  }, 1000);
+}
+$("#bwCancel").onclick = async () => {
+  clearTimeout(bwTimer); $("#bwModal").classList.remove("show");
+  await fetch("/api/accounts/browser-login", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({cancel: true})});
+};
+$("#bwRetry").onclick = startBrowserLogin;
+$("#bwOther").onclick = () => { $("#bwCancel").onclick(); openToken(); };
+$("#tokApp").onclick = () => { $("#tokModal").classList.remove("show"); openSetup("soundcloud"); };
 function openToken(){
   $("#tokErr").textContent = ""; $("#tokInput").value = ""; $("#tokModal").classList.add("show"); $("#tokInput").focus();
 }
