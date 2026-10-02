@@ -7,11 +7,14 @@ Needs: musicdl.py in the same folder, plus `pip install spotdl scdl` and ffmpeg.
 
 Drag tracks/playlists from the Spotify app, a browser tab, or SoundCloud onto the page,
 drop a .txt file of links, or paste links / "Artist - Title" searches into the box.
+Connect your Spotify / SoundCloud accounts to download your own playlists and liked songs.
+
+Connected accounts and the download queue are saved in an SQLite file (see store.py),
+so both survive restarts. Unfinished downloads resume when the app starts again.
 """
 
 from __future__ import annotations
 
-import itertools
 import json
 import os
 import platform
@@ -26,19 +29,23 @@ import string
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import accounts  # noqa: E402
+import config  # noqa: E402
 import musicdl  # noqa: E402
+import store  # noqa: E402
 
-HOST, PORT = "127.0.0.1", 8765
-DEFAULT_OUT = str(Path.home() / "Music" / "musicdl")
+HOST, PORT = config.HOST, config.PORT
+DEFAULT_OUT = config.DEFAULT_OUT
 LOG_LIMIT = 500
+LOG_SAVE_EVERY = 3.0   # seconds between saving a running job's log to disk
 
+# In-memory view of the jobs table (fast to poll); every change is written through to store.
 jobs: dict[int, dict] = {}
 jobs_lock = threading.Lock()
 work: "queue.Queue[int]" = queue.Queue()
-ids = itertools.count(1)
 tools: dict[str, list[str] | None] = {}
 
 DONE_RE = re.compile(r'^(Downloaded "|Skipping |.*already (downloaded|exists))', re.I)
@@ -55,15 +62,35 @@ def get_tool(name: str):
     return tools[name]
 
 
+def set_job(job: dict, **fields) -> None:
+    """Update a job in memory and on disk. Call with jobs_lock held."""
+    job.update(fields)
+    store.update_job(job["id"], **fields)
+
+
+def load_jobs() -> None:
+    """Restore the queue from disk. Downloads cut off by a restart are queued again
+    (already-finished tracks are skipped thanks to the archive files)."""
+    with jobs_lock:
+        for job in store.load_jobs():
+            jobs[job["id"]] = job
+            if job["status"] == "running":
+                set_job(job, status="queued", started=None,
+                        log=job["log"] + ["(app restarted - resuming this download)"])
+        pending = sorted(jid for jid, j in jobs.items() if j["status"] == "queued")
+    for jid in pending:
+        work.put(jid)
+
+
 def worker() -> None:
     while True:
         jid = work.get()
         with jobs_lock:
             job = jobs.get(jid)
-            if not job or job["status"] == "cancelled":
+            if not job or job["status"] != "queued":
                 continue
-            job["status"] = "running"
-            job["started"] = time.time()
+            set_job(job, status="running", started=time.time())
+        last_save = [time.time()]
 
         def log(line: str, job=job) -> None:
             with jobs_lock:
@@ -74,20 +101,27 @@ def worker() -> None:
                 m = TOTAL_RE.search(line)
                 if m:
                     job["total"] = int(m.group(1))
+                if time.time() - last_save[0] > LOG_SAVE_EVERY:
+                    last_save[0] = time.time()
+                    store.update_job(job["id"], log=job["log"], done=job["done"], total=job["total"])
 
         j = musicdl.classify(job["input"])
         out = Path(job["output"]).expanduser().resolve()
         try:
+            # Use the connected account for this service (if any); tokens are refreshed as needed.
+            tokens = accounts.tokens_for_downloads(log=log)
             if j.source in {"spotify", "search"}:
                 cmd = get_tool("spotdl")
                 ok = bool(cmd) and musicdl.download_spotify(
-                    j, cmd, out, job["format"], "320k", 4, log=log, split=job["split"])
+                    j, cmd, out, job["format"], "320k", 4, log=log, split=job["split"],
+                    auth_token=tokens.get("spotify"))
                 if not cmd:
                     log("! spotdl is not installed. Run: pip install spotdl")
             else:
                 cmd = get_tool("scdl")
                 ok = bool(cmd) and musicdl.download_soundcloud(
-                    j, cmd, out, job["format"], log=log, split=job["split"])
+                    j, cmd, out, job["format"], log=log, split=job["split"],
+                    auth_token=tokens.get("soundcloud"))
                 if not cmd:
                     log("! scdl is not installed. Run: pip install scdl")
         except Exception as exc:  # noqa: BLE001
@@ -95,8 +129,8 @@ def worker() -> None:
             ok = False
 
         with jobs_lock:
-            job["status"] = "done" if ok else "failed"
-            job["finished"] = time.time()
+            set_job(job, status="done" if ok else "failed", finished=time.time(),
+                    log=job["log"], done=job["done"], total=job["total"])
 
 
 # --------------------------------------------------------------------------- #
@@ -147,9 +181,35 @@ def browse(path: str | None) -> dict:
 BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
+SERVICES = set(accounts.SERVICES)
+
+
+def allowed_hosts() -> set[str]:
+    hosts = {f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"{HOST}:{PORT}"}
+    if HOST in {"0.0.0.0", "::"}:
+        return set()          # listening on the network on purpose; can't know every name
+    return hosts
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):  # keep the terminal quiet
         pass
+
+    def _host_ok(self) -> bool:
+        """Block other websites from reaching this local app (DNS rebinding / CSRF),
+        which matters now that it holds your account logins."""
+        hosts = allowed_hosts()
+        if hosts and (self.headers.get("Host") or "") not in hosts:
+            self._send(403, b"forbidden", "text/plain")
+            return False
+        return True
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _send(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)
@@ -170,12 +230,28 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        if not self._host_ok():
+            return
         url = urlparse(self.path)
-        if url.path == "/api/browse":
+        parts = url.path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "auth" and parts[1] in SERVICES:
+            self._auth(parts[1], parts[2], {k: v[0] for k, v in parse_qs(url.query).items()})
+        elif url.path == "/api/accounts":
+            self._json({"accounts": accounts.status()})
+        elif url.path == "/api/library":
+            service = parse_qs(url.query).get("service", [""])[0]
+            if service not in SERVICES:
+                self._json({"error": "Unknown service."}, 400)
+                return
+            try:
+                self._json({"items": accounts.library(service)})
+            except accounts.AuthError as exc:
+                self._json({"error": str(exc)}, 400)
+        elif url.path == "/api/browse":
             self._json(browse(parse_qs(url.query).get("path", [None])[0]))
-        elif self.path == "/":
+        elif url.path == "/":
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
-        elif self.path == "/api/state":
+        elif url.path == "/api/state":
             with jobs_lock:
                 data = [
                     {k: v for k, v in j.items() if k != "log"} | {"log": j["log"][-80:]}
@@ -189,10 +265,42 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found", "text/plain")
 
+    def _auth(self, service: str, step: str, params: dict) -> None:
+        """/auth/<service>/login sends you to the service; /auth/<service>/callback is where it sends you back."""
+        try:
+            if step == "login":
+                self._redirect(accounts.login_url(service))
+                return
+            if step == "callback":
+                acc = accounts.complete_login(service, params)
+                self._redirect(f"/?connected={service}&as={quote(acc['display_name'] or '')}")
+                return
+            self._send(404, b"not found", "text/plain")
+        except accounts.AuthError as exc:
+            self._redirect(f"/?auth_error={quote(str(exc))}&service={service}")
+
     def do_POST(self):
+        if not self._host_ok():
+            return
+        # Browsers can't send a cross-site application/json POST without CORS approval (which we never give).
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+            self._json({"error": "Expected JSON."}, 415)
+            return
         body = self._body()
-        if self.path == "/api/jobs":
+        if self.path == "/api/accounts/disconnect":
+            service = body.get("service")
+            if service in SERVICES:
+                accounts.disconnect(service)
+            self._json({"ok": True, "accounts": accounts.status()})
+        elif self.path == "/api/accounts/token":
+            try:
+                acc = accounts.connect_with_token(str(body.get("service", "")), str(body.get("token", "")))
+                self._json({"ok": True, "displayName": acc["display_name"], "accounts": accounts.status()})
+            except accounts.AuthError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+        elif self.path == "/api/jobs":
             items = [str(i).strip() for i in body.get("items", []) if str(i).strip()]
+            titles = body.get("titles") if isinstance(body.get("titles"), dict) else {}
             fmt = body.get("format", "mp3")
             if fmt not in {"mp3", "flac", "m4a", "opus", "ogg", "wav"}:
                 fmt = "mp3"
@@ -205,14 +313,17 @@ class Handler(BaseHTTPRequestHandler):
                     if item in active:
                         continue
                     c = musicdl.classify(item)
-                    jid = next(ids)
-                    jobs[jid] = {
-                        "id": jid, "input": item, "source": c.source, "kind": c.kind,
+                    title = titles.get(item)
+                    job = {
+                        "input": item, "title": str(title)[:200] if title else None,
+                        "source": c.source, "kind": c.kind,
                         "format": fmt, "output": output, "split": split, "status": "queued",
                         "done": 0, "total": None, "log": [],
                         "added": time.time(), "started": None, "finished": None,
                     }
-                    added.append(jid)
+                    job["id"] = store.insert_job(job)
+                    jobs[job["id"]] = job
+                    added.append(job["id"])
             for jid in added:
                 work.put(jid)
             self._json({"added": added})
@@ -220,19 +331,21 @@ class Handler(BaseHTTPRequestHandler):
             with jobs_lock:
                 j = jobs.get(int(body.get("id", 0)))
                 if j and j["status"] == "queued":
-                    j["status"] = "cancelled"
+                    set_job(j, status="cancelled")
             self._json({"ok": True})
         elif self.path == "/api/retry":
             with jobs_lock:
                 j = jobs.get(int(body.get("id", 0)))
                 if j and j["status"] in {"failed", "cancelled"}:
-                    j.update(status="queued", done=0, total=None, log=[], started=None, finished=None)
+                    set_job(j, status="queued", done=0, total=None, log=[], started=None, finished=None)
                     work.put(j["id"])
             self._json({"ok": True})
         elif self.path == "/api/clear":
             with jobs_lock:
-                for jid in [k for k, v in jobs.items() if v["status"] in {"done", "failed", "cancelled"}]:
+                finished = [k for k, v in jobs.items() if v["status"] in {"done", "failed", "cancelled"}]
+                for jid in finished:
                     del jobs[jid]
+                store.delete_jobs(finished)
             self._json({"ok": True})
         elif self.path == "/api/mkdir":
             name = str(body.get("name", "")).strip()
@@ -355,6 +468,28 @@ pre{font:12px/1.45 "JetBrains Mono",monospace;background:var(--bg);border:1px so
 .newrow input{flex:1;min-width:0;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 12px;font:inherit}
 .foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--line)}
 .err{color:var(--bad);font-size:13px;padding:0 18px 6px}
+.accounts{display:grid;align-items:start;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:16px}
+.acct{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.acct .row{flex-wrap:wrap}
+.acct .who{flex:1;min-width:0;display:flex;align-items:center;gap:10px}
+.acct .who b{display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct .who small{display:block;color:var(--muted);font-size:12px}
+.avatar{width:32px;height:32px;border-radius:50%;flex:0 0 auto;background:var(--line);object-fit:cover;display:grid;place-items:center;font-weight:700;font-size:13px;color:var(--muted)}
+.acct .btns{display:flex;gap:6px;flex-wrap:wrap}
+.acct .note{color:var(--muted);font-size:12px;word-break:break-word}
+.acct .note code{font:11px "JetBrains Mono",monospace}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:5px;background:var(--line)}
+.dot.on{background:var(--ok)} .dot.warn{background:var(--bad)}
+a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:var(--accent);color:var(--accent-ink);text-decoration:none;font-weight:500}
+.libfilter{width:100%;margin-top:10px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 12px;font:inherit}
+.lib{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:10px}
+.lib:hover{background:var(--bg)}
+.lib .thumb{width:40px;height:40px;border-radius:6px;background:var(--line);flex:0 0 auto;object-fit:cover}
+.lib .thumb.liked{background:linear-gradient(135deg,var(--accent),var(--se))}
+.lib .txt{flex:1;min-width:0}
+.lib .txt b{display:block;font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lib .txt small{color:var(--muted);font-size:12px}
+.sheet p{margin:8px 0 0;font-size:13px;color:var(--muted)}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(80px);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:12px;font-size:14px;transition:.25s;opacity:0}
 .toast.show{transform:translateX(-50%);opacity:1}
 </style>
@@ -365,6 +500,8 @@ pre{font:12px/1.45 "JetBrains Mono",monospace;background:var(--bg);border:1px so
     <h1>Drop<span>&amp;</span>Download</h1>
     <div class="sub">Spotify &middot; SoundCloud &middot; songs or playlists</div>
   </header>
+
+  <div class="accounts" id="accounts"></div>
 
   <div class="warn" id="warn">ffmpeg wasn't found, and downloads need it. Open a terminal, run <b>spotdl --download-ffmpeg</b>, then refresh this page.</div>
 
@@ -414,6 +551,32 @@ pre{font:12px/1.45 "JetBrains Mono",monospace;background:var(--bg);border:1px so
     </div>
   </div>
 </div>
+<div class="modal" id="libModal">
+  <div class="sheet" role="dialog" aria-label="Your library">
+    <div class="top">
+      <h3 id="libTitle">Your library</h3>
+      <div class="crumb" id="libSub"></div>
+      <input class="libfilter" id="libFilter" placeholder="Filter playlists" autocomplete="off">
+    </div>
+    <div class="dirs" id="libList"></div>
+    <div class="err" id="libErr"></div>
+    <div class="foot"><button class="ghost" type="button" data-close>Close</button></div>
+  </div>
+</div>
+<div class="modal" id="tokModal">
+  <div class="sheet" role="dialog" aria-label="Connect SoundCloud with a token">
+    <div class="top">
+      <h3>Connect SoundCloud with a token</h3>
+      <p>Log in at soundcloud.com in your browser, open developer tools (F12) &rarr; Application / Storage &rarr; Cookies &rarr; soundcloud.com, and copy the value of <b>oauth_token</b>. It stays on this computer.</p>
+    </div>
+    <div class="newrow"><input id="tokInput" placeholder="2-123456-..." autocomplete="off" spellcheck="false"></div>
+    <div class="err" id="tokErr"></div>
+    <div class="foot">
+      <button class="ghost" type="button" data-close>Cancel</button>
+      <button type="button" id="tokSave">Connect</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -422,9 +585,9 @@ const LINK_RE = /(https?:\/\/(?:open\.spotify\.com|(?:www\.|m\.|on\.)?soundcloud
 const openLogs = new Set();
 let firstState = true;
 
-function toast(msg){
+function toast(msg, ms = 2200){
   const t = $("#toast"); t.textContent = msg; t.classList.add("show");
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2200);
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), ms);
 }
 const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
@@ -434,10 +597,10 @@ function extract(text, allowSearch){
   return text.split(/\n|;/).map(s => s.trim()).filter(Boolean);
 }
 
-async function add(items){
+async function add(items, titles){
   if (!items.length){ toast("No Spotify or SoundCloud links found"); return; }
   const r = await fetch("/api/jobs", {method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({items, format: $("#format").value, output: outDir, split: $("#split").checked})});
+    body: JSON.stringify({items, titles: titles || {}, format: $("#format").value, output: outDir, split: $("#split").checked})});
   const d = await r.json();
   toast(d.added.length ? `Added ${d.added.length} to the queue` : "Already in the queue");
   refresh();
@@ -451,7 +614,7 @@ document.addEventListener("dragleave", () => { if (--depth <= 0){ depth = 0; doc
 document.addEventListener("dragover", e => e.preventDefault());
 document.addEventListener("drop", async e => {
   e.preventDefault(); depth = 0; document.body.classList.remove("dragging");
-  if ($("#modal").classList.contains("show")) return;
+  if (document.querySelector(".modal.show")) return;
   const dt = e.dataTransfer; let text = "";
   for (const f of dt.files || []) if (/\.(txt|csv|m3u8?)$/i.test(f.name) || f.type.startsWith("text")) text += "\n" + await f.text();
   text += "\n" + (dt.getData("text/uri-list") || "") + "\n" + (dt.getData("text/plain") || "") + "\n" + (dt.getData("text/html") || "");
@@ -459,7 +622,7 @@ document.addEventListener("drop", async e => {
 });
 $("#drop").addEventListener("click", () => $("#text").focus());
 document.addEventListener("paste", e => {
-  if (document.activeElement === $("#text") || document.activeElement === $("#newName")) return;
+  if (document.activeElement === $("#text") || document.querySelector(".modal.show")) return;
   const items = extract(e.clipboardData.getData("text"), false);
   if (items.length){ e.preventDefault(); add(items); }
 });
@@ -501,7 +664,10 @@ async function browseTo(path){
 $("#chooseBtn").onclick = () => { $("#modal").classList.add("show"); browseTo(outDir); };
 $("#cancelPick").onclick = () => $("#modal").classList.remove("show");
 $("#modal").onclick = e => { if (e.target.id === "modal") $("#modal").classList.remove("show"); };
-document.addEventListener("keydown", e => { if (e.key === "Escape") $("#modal").classList.remove("show"); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") document.querySelectorAll(".modal").forEach(m => m.classList.remove("show")); });
+document.querySelectorAll(".modal").forEach(m => {
+  m.addEventListener("click", e => { if (e.target === m || e.target.hasAttribute("data-close")) m.classList.remove("show"); });
+});
 $("#usePick").onclick = () => { setOut(pickPath); $("#modal").classList.remove("show"); toast("Saving to " + pickPath); };
 async function makeFolder(){
   const name = $("#newName").value.trim(); if (!name) { $("#newName").focus(); return; }
@@ -514,6 +680,8 @@ $("#mkBtn").onclick = makeFolder;
 $("#newName").addEventListener("keydown", e => { if (e.key === "Enter"){ e.preventDefault(); makeFolder(); } });
 
 function label(j){
+  if (j.title) return j.title;
+  if (/^spotify:(saved|liked)$/i.test(j.input)) return "Spotify Liked Songs";
   if (j.source === "search") return j.input;
   return j.input.replace(/^https?:\/\/(www\.)?/, "").replace(/\?.*$/, "");
 }
@@ -558,6 +726,97 @@ function render(state){
     const s = scrolls[p.dataset.id]; p.scrollTop = (s === undefined || s === "bottom") ? p.scrollHeight : s; });
 }
 
+/* connected accounts */
+let accts = [];
+const SVC_CLASS = {spotify: "b-spotify", soundcloud: "b-soundcloud"};
+function renderAccounts(){
+  $("#accounts").innerHTML = accts.map(a => {
+    const initial = esc((a.displayName || a.name || "?").trim().charAt(0).toUpperCase());
+    if (a.connected){
+      const avatar = a.avatarUrl ? `<img class="avatar" src="${esc(a.avatarUrl)}" alt="">` : `<span class="avatar">${initial}</span>`;
+      const state = a.needsReconnect ? `<span class="dot warn"></span>Login expired` : `<span class="dot on"></span>Connected${a.method === "token" ? " with token" : ""}`;
+      const fix = a.needsReconnect ? (a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Reconnect</a>` : a.tokenPaste ? `<button class="small" data-token="${a.service}">Paste new token</button>` : "") : "";
+      return `<div class="acct">
+        <div class="row"><span class="badge ${SVC_CLASS[a.service]}">${esc(a.name)}</span>
+          <div class="who">${avatar}<div style="min-width:0"><b>${a.profileUrl ? `<a href="${esc(a.profileUrl)}" target="_blank" rel="noopener" style="color:inherit">${esc(a.displayName)}</a>` : esc(a.displayName)}</b><small>${state}</small></div></div></div>
+        <div class="btns">${fix}${a.needsReconnect ? "" : `<button class="small" data-lib="${a.service}">Your library</button>`}
+          <button class="ghost small" data-disc="${a.service}">Disconnect</button></div>
+      </div>`;
+    }
+    const connect = a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Log in with ${esc(a.name)}</a>` : "";
+    const paste = a.tokenPaste ? `<button class="${a.loginConfigured ? "ghost " : ""}small" data-token="${a.service}">Use a token</button>` : "";
+    const note = a.loginConfigured ? "Connect to download your private playlists and liked songs."
+      : `Login isn't set up yet. ${esc(a.setup).replace(esc(a.redirectUri), `<code>${esc(a.redirectUri)}</code>`)}`;
+    return `<div class="acct">
+      <div class="row"><span class="badge ${SVC_CLASS[a.service]}">${esc(a.name)}</span>
+        <div class="who"><span class="avatar">${initial}</span><div><b>Not connected</b><small><span class="dot"></span>Public links still work</small></div></div></div>
+      <div class="note">${note}</div>
+      ${connect || paste ? `<div class="btns">${connect}${paste}</div>` : ""}
+    </div>`;
+  }).join("");
+  $("#accounts").querySelectorAll("[data-disc]").forEach(b => b.onclick = async () => {
+    const a = accts.find(x => x.service === b.dataset.disc);
+    if (!confirm(`Disconnect ${a.name}? The saved login is deleted from this computer.`)) return;
+    const d = await (await fetch("/api/accounts/disconnect", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({service: a.service})})).json();
+    accts = d.accounts; renderAccounts(); toast(a.name + " disconnected");
+  });
+  $("#accounts").querySelectorAll("[data-lib]").forEach(b => b.onclick = () => openLibrary(b.dataset.lib));
+  $("#accounts").querySelectorAll("[data-token]").forEach(b => b.onclick = () => {
+    $("#tokErr").textContent = ""; $("#tokInput").value = ""; $("#tokModal").classList.add("show"); $("#tokInput").focus();
+  });
+}
+async function loadAccounts(){
+  try { accts = (await (await fetch("/api/accounts")).json()).accounts; renderAccounts(); } catch {}
+}
+async function saveToken(){
+  const token = $("#tokInput").value.trim(); if (!token){ $("#tokInput").focus(); return; }
+  $("#tokSave").disabled = true; $("#tokErr").textContent = "Checking...";
+  try {
+    const d = await (await fetch("/api/accounts/token", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({service: "soundcloud", token})})).json();
+    if (!d.ok){ $("#tokErr").textContent = d.error; return; }
+    accts = d.accounts; renderAccounts(); $("#tokModal").classList.remove("show"); toast("Connected SoundCloud as " + d.displayName);
+  } finally { $("#tokSave").disabled = false; }
+}
+$("#tokSave").onclick = saveToken;
+$("#tokInput").addEventListener("keydown", e => { if (e.key === "Enter"){ e.preventDefault(); saveToken(); } });
+
+let libItems = [];
+function renderLibrary(){
+  const q = $("#libFilter").value.trim().toLowerCase();
+  const shown = libItems.map((it, i) => [it, i]).filter(([it]) => !q || it.name.toLowerCase().includes(q) || (it.owner || "").toLowerCase().includes(q));
+  $("#libList").innerHTML = shown.map(([it, i]) => {
+    const thumb = it.image ? `<img class="thumb" src="${esc(it.image)}" alt="" loading="lazy">` : `<span class="thumb ${it.kind === "liked" ? "liked" : ""}"></span>`;
+    const bits = [it.count != null ? `${it.count} track${it.count === 1 ? "" : "s"}` : "", it.owner ? "by " + esc(it.owner) : ""].filter(Boolean).join(" · ");
+    return `<div class="lib">${thumb}<div class="txt"><b>${esc(it.name)}</b><small>${bits}</small></div><button class="small" data-i="${i}">Download</button></div>`;
+  }).join("") || `<div class="none">${libItems.length ? "No matches." : "Nothing here yet."}</div>`;
+  $("#libList").querySelectorAll("button[data-i]").forEach(b => b.onclick = () => {
+    const it = libItems[+b.dataset.i]; add([it.input], {[it.input]: it.name});
+    b.textContent = "Added"; b.disabled = true;
+  });
+}
+async function openLibrary(service){
+  const a = accts.find(x => x.service === service);
+  $("#libTitle").textContent = `Your ${a.name} library`; $("#libSub").textContent = a.displayName;
+  $("#libErr").textContent = ""; $("#libFilter").value = ""; libItems = [];
+  $("#libList").innerHTML = `<div class="none">Loading...</div>`;
+  $("#libModal").classList.add("show");
+  try {
+    const d = await (await fetch("/api/library?service=" + service)).json();
+    if (d.error){ $("#libErr").textContent = d.error; $("#libList").innerHTML = ""; loadAccounts(); return; }
+    libItems = d.items; renderLibrary();
+  } catch { $("#libErr").textContent = "Couldn't load your library."; $("#libList").innerHTML = ""; }
+}
+$("#libFilter").addEventListener("input", renderLibrary);
+
+/* coming back from a login page */
+(() => {
+  const p = new URLSearchParams(location.search);
+  if (p.has("connected")) toast(`Connected ${p.get("connected") === "spotify" ? "Spotify" : "SoundCloud"}${p.get("as") ? " as " + p.get("as") : ""}`);
+  if (p.has("auth_error")) toast("Couldn't connect: " + p.get("auth_error"), 7000);
+  if (p.has("connected") || p.has("auth_error")) history.replaceState(null, "", "/");
+})();
+loadAccounts();
+
 async function refresh(){
   try { render(await (await fetch("/api/state")).json()); }
   catch { $("#stats").textContent = "App not running. Start it with: python app.py"; }
@@ -570,15 +829,20 @@ refresh(); setInterval(refresh, 1000);
 
 
 def main() -> None:
+    store.connect()
+    load_jobs()
     threading.Thread(target=worker, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     url = f"http://{HOST}:{PORT}"
     print(f"Drop & Download running at {url}  (Ctrl+C to stop)")
+    print(f"Saved data: {config.DB_PATH}")
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":
