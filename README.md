@@ -48,21 +48,23 @@ Re-running the same playlist only downloads tracks you don't already have.
 Connecting lets you download **your own** private playlists and liked songs, and browse them
 from **Your library** instead of copying links. Public links work without connecting.
 
+Click **Log in with Spotify** (or SoundCloud) at the top of the page. The first time, the app
+walks you through a one-time setup, because each service needs to know about your copy of the app:
+
 **Spotify**
 
-1. Create a free app at https://developer.spotify.com/dashboard.
-2. In its settings, add the Redirect URI `http://127.0.0.1:8765/auth/spotify/callback`
-   (use your port if you changed `MUSICDL_PORT`).
-3. Put its Client ID in `.env` as `SPOTIFY_CLIENT_ID` (and the secret as `SPOTIFY_CLIENT_SECRET`).
-4. Restart the app and click **Log in with Spotify**.
+1. Create a free app at https://developer.spotify.com/dashboard (tick **Web API**).
+2. Add the Redirect URI the setup box shows, normally `http://127.0.0.1:8765/auth/spotify/callback`.
+3. Paste the app's Client ID into the setup box and click **Save and log in**. It's saved, so this
+   is only needed once. (Setting `SPOTIFY_CLIENT_ID` in `.env` works too and takes priority.)
 
 Spotify apps start in development mode, so only you (and up to a few users you add in the
 dashboard) can log in. That's fine for a personal app.
 
 **SoundCloud**
 
-- With a SoundCloud API app: set `SOUNDCLOUD_CLIENT_ID` / `SOUNDCLOUD_CLIENT_SECRET` and register
-  the Redirect URI `http://127.0.0.1:8765/auth/soundcloud/callback`, then click **Log in with SoundCloud**.
+- With a SoundCloud API app: register the Redirect URI `http://127.0.0.1:8765/auth/soundcloud/callback`,
+  then click **Log in with SoundCloud** and paste its Client ID and Secret (or set them in `.env`).
 - Without one (SoundCloud rarely approves new apps): click **Use a token** and paste the
   `oauth_token` cookie from soundcloud.com while logged in in your browser.
 
@@ -83,7 +85,7 @@ browser UI ──HTTP──> app.py ──> musicdl.py ──> spotDL / scdl (do
 | `app.py`      | Local web server + page, download queue and worker                      |
 | `musicdl.py`  | Classifies links and runs spotDL / scdl (also the CLI)                  |
 | `accounts.py` | OAuth 2 + PKCE login, token refresh, listing your playlists / likes     |
-| `store.py`    | SQLite persistence: `accounts` (logins) and `jobs` (queue + history)    |
+| `store.py`    | SQLite persistence: `accounts` (logins), `jobs` (queue + history), `settings` (setup entered in the app) |
 | `config.py`   | Reads settings from the environment / `.env`                            |
 
 **Persistent data.** Everything the app needs to remember lives in one SQLite file,

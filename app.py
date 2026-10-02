@@ -229,6 +229,16 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except Exception as exc:  # noqa: BLE001 - report instead of dropping the connection
+            print(f"! {self.command} {self.path} failed: {exc!r}")
+            try:
+                self._json({"error": f"Server error: {exc}"}, 500)
+            except Exception:  # noqa: BLE001
+                pass
+
     def do_GET(self):
         if not self._host_ok():
             return
@@ -292,6 +302,13 @@ class Handler(BaseHTTPRequestHandler):
             if service in SERVICES:
                 accounts.disconnect(service)
             self._json({"ok": True, "accounts": accounts.status()})
+        elif self.path == "/api/accounts/setup":
+            try:
+                accounts.save_client_credentials(str(body.get("service", "")), str(body.get("clientId", "")),
+                                                 str(body.get("clientSecret", "")))
+                self._json({"ok": True, "accounts": accounts.status()})
+            except accounts.AuthError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
         elif self.path == "/api/accounts/token":
             try:
                 acc = accounts.connect_with_token(str(body.get("service", "")), str(body.get("token", "")))
@@ -490,6 +507,11 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
 .lib .txt b{display:block;font-size:14px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lib .txt small{color:var(--muted);font-size:12px}
 .sheet p{margin:8px 0 0;font-size:13px;color:var(--muted)}
+.setup ol{margin:4px 0;padding:0 14px 0 32px;font-size:14px;line-height:1.6}
+.setup li{margin:6px 0}
+.setup a{color:var(--accent)}
+.copy{display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap}
+.copy code{font:12px "JetBrains Mono",monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:5px 8px;word-break:break-all}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(80px);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:12px;font-size:14px;transition:.25s;opacity:0}
 .toast.show{transform:translateX(-50%);opacity:1}
 </style>
@@ -501,7 +523,7 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
     <div class="sub">Spotify &middot; SoundCloud &middot; songs or playlists</div>
   </header>
 
-  <div class="accounts" id="accounts"></div>
+  <div class="accounts" id="accounts"><div class="acct"><div class="note">Loading your accounts...</div></div></div>
 
   <div class="warn" id="warn">ffmpeg wasn't found, and downloads need it. Open a terminal, run <b>spotdl --download-ffmpeg</b>, then refresh this page.</div>
 
@@ -561,6 +583,23 @@ a.btn{font:inherit;border-radius:8px;padding:5px 10px;font-size:13px;background:
     <div class="dirs" id="libList"></div>
     <div class="err" id="libErr"></div>
     <div class="foot"><button class="ghost" type="button" data-close>Close</button></div>
+  </div>
+</div>
+<div class="modal" id="setupModal">
+  <div class="sheet" role="dialog" aria-label="Set up login">
+    <div class="top">
+      <h3 id="setupTitle">Set up login</h3>
+      <p>One-time setup. The service needs to know this app before you can log in.</p>
+    </div>
+    <div class="dirs setup" id="setupSteps"></div>
+    <div class="newrow"><input id="setupId" placeholder="Client ID" autocomplete="off" spellcheck="false"></div>
+    <div class="newrow" id="setupSecretRow"><input id="setupSecret" placeholder="Client Secret" autocomplete="off" spellcheck="false" type="password"></div>
+    <div class="err" id="setupErr"></div>
+    <div class="foot">
+      <button class="ghost" type="button" id="setupAlt">Use a token instead</button>
+      <button class="ghost" type="button" data-close>Cancel</button>
+      <button type="button" id="setupSave">Save and log in</button>
+    </div>
   </div>
 </div>
 <div class="modal" id="tokModal">
@@ -735,7 +774,8 @@ function renderAccounts(){
     if (a.connected){
       const avatar = a.avatarUrl ? `<img class="avatar" src="${esc(a.avatarUrl)}" alt="">` : `<span class="avatar">${initial}</span>`;
       const state = a.needsReconnect ? `<span class="dot warn"></span>Login expired` : `<span class="dot on"></span>Connected${a.method === "token" ? " with token" : ""}`;
-      const fix = a.needsReconnect ? (a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Reconnect</a>` : a.tokenPaste ? `<button class="small" data-token="${a.service}">Paste new token</button>` : "") : "";
+      const fix = !a.needsReconnect ? "" : a.method === "token" ? `<button class="small" data-token="${a.service}">Paste new token</button>`
+        : a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Reconnect</a>` : `<button class="small" data-setup="${a.service}">Reconnect</button>`;
       return `<div class="acct">
         <div class="row"><span class="badge ${SVC_CLASS[a.service]}">${esc(a.name)}</span>
           <div class="who">${avatar}<div style="min-width:0"><b>${a.profileUrl ? `<a href="${esc(a.profileUrl)}" target="_blank" rel="noopener" style="color:inherit">${esc(a.displayName)}</a>` : esc(a.displayName)}</b><small>${state}</small></div></div></div>
@@ -743,15 +783,16 @@ function renderAccounts(){
           <button class="ghost small" data-disc="${a.service}">Disconnect</button></div>
       </div>`;
     }
-    const connect = a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Log in with ${esc(a.name)}</a>` : "";
-    const paste = a.tokenPaste ? `<button class="${a.loginConfigured ? "ghost " : ""}small" data-token="${a.service}">Use a token</button>` : "";
-    const note = a.loginConfigured ? "Connect to download your private playlists and liked songs."
-      : `Login isn't set up yet. ${esc(a.setup).replace(esc(a.redirectUri), `<code>${esc(a.redirectUri)}</code>`)}`;
+    const connect = a.loginConfigured ? `<a class="btn" href="/auth/${a.service}/login">Log in with ${esc(a.name)}</a>`
+      : `<button class="small" data-setup="${a.service}">Log in with ${esc(a.name)}</button>`;
+    const paste = a.tokenPaste ? `<button class="ghost small" data-token="${a.service}">Use a token</button>` : "";
+    const change = a.loginConfigured ? `<button class="ghost small" data-setup="${a.service}" title="Change the Client ID used to log in">Setup</button>` : "";
+    const note = "Log in to download your private playlists and liked songs.";
     return `<div class="acct">
       <div class="row"><span class="badge ${SVC_CLASS[a.service]}">${esc(a.name)}</span>
         <div class="who"><span class="avatar">${initial}</span><div><b>Not connected</b><small><span class="dot"></span>Public links still work</small></div></div></div>
       <div class="note">${note}</div>
-      ${connect || paste ? `<div class="btns">${connect}${paste}</div>` : ""}
+      <div class="btns">${connect}${paste}${change}</div>
     </div>`;
   }).join("");
   $("#accounts").querySelectorAll("[data-disc]").forEach(b => b.onclick = async () => {
@@ -761,13 +802,59 @@ function renderAccounts(){
     accts = d.accounts; renderAccounts(); toast(a.name + " disconnected");
   });
   $("#accounts").querySelectorAll("[data-lib]").forEach(b => b.onclick = () => openLibrary(b.dataset.lib));
-  $("#accounts").querySelectorAll("[data-token]").forEach(b => b.onclick = () => {
-    $("#tokErr").textContent = ""; $("#tokInput").value = ""; $("#tokModal").classList.add("show"); $("#tokInput").focus();
-  });
+  $("#accounts").querySelectorAll("[data-token]").forEach(b => b.onclick = openToken);
+  $("#accounts").querySelectorAll("[data-setup]").forEach(b => b.onclick = () => openSetup(b.dataset.setup));
+}
+function openToken(){
+  $("#tokErr").textContent = ""; $("#tokInput").value = ""; $("#tokModal").classList.add("show"); $("#tokInput").focus();
 }
 async function loadAccounts(){
-  try { accts = (await (await fetch("/api/accounts")).json()).accounts; renderAccounts(); } catch {}
+  try {
+    const r = await fetch("/api/accounts"); const d = await r.json();
+    if (!d.accounts) throw new Error(d.error || r.status);
+    accts = d.accounts; renderAccounts();
+  } catch (e) {
+    $("#accounts").innerHTML = `<div class="acct"><div class="note">Couldn't load your Spotify / SoundCloud accounts (${esc(e.message || e)}). Restart the app with <code>python app.py</code> and refresh; the terminal shows the details.</div></div>`;
+  }
 }
+
+/* one-time login setup, done in the app instead of editing .env */
+let setupSvc = "";
+const SETUP_STEPS = {
+  spotify: uri => `<ol>
+    <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify developer dashboard</a>, log in and click <b>Create app</b> (any name and description).</li>
+    <li>Under <b>Redirect URIs</b> add this address exactly, and tick <b>Web API</b>:
+      <div class="copy"><code>${esc(uri)}</code><button class="ghost small" type="button" data-copy="${esc(uri)}">Copy</button></div></li>
+    <li>Save, open the app's <b>Settings</b> and paste its <b>Client ID</b> below.</li></ol>`,
+  soundcloud: uri => `<ol>
+    <li>Open <a href="https://soundcloud.com/you/apps" target="_blank" rel="noopener">soundcloud.com/you/apps</a> and register an app. (SoundCloud doesn't always approve new apps; if you can't get one, use a token instead.)</li>
+    <li>Set its <b>Redirect URI</b> to:
+      <div class="copy"><code>${esc(uri)}</code><button class="ghost small" type="button" data-copy="${esc(uri)}">Copy</button></div></li>
+    <li>Paste the app's <b>Client ID</b> and <b>Client Secret</b> below.</li></ol>`,
+};
+function openSetup(service){
+  const a = accts.find(x => x.service === service); setupSvc = service;
+  $("#setupTitle").textContent = `Set up ${a.name} login`;
+  $("#setupSteps").innerHTML = SETUP_STEPS[service](a.redirectUri);
+  $("#setupSteps").querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.dataset.copy); b.textContent = "Copied"; } catch { toast("Select the address and copy it"); }
+  });
+  $("#setupSecretRow").style.display = a.needsSecret ? "" : "none";
+  $("#setupAlt").style.display = a.tokenPaste ? "" : "none";
+  $("#setupId").value = ""; $("#setupSecret").value = ""; $("#setupErr").textContent = "";
+  $("#setupModal").classList.add("show"); $("#setupId").focus();
+}
+async function saveSetup(){
+  const clientId = $("#setupId").value.trim(), clientSecret = $("#setupSecret").value.trim();
+  if (!clientId){ $("#setupId").focus(); return; }
+  const d = await (await fetch("/api/accounts/setup", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({service: setupSvc, clientId, clientSecret})})).json();
+  if (!d.ok){ $("#setupErr").textContent = d.error; return; }
+  location.href = `/auth/${setupSvc}/login`;
+}
+$("#setupSave").onclick = saveSetup;
+[$("#setupId"), $("#setupSecret")].forEach(i => i.addEventListener("keydown", e => { if (e.key === "Enter"){ e.preventDefault(); saveSetup(); } }));
+$("#setupAlt").onclick = () => { $("#setupModal").classList.remove("show"); openToken(); };
 async function saveToken(){
   const token = $("#tokInput").value.trim(); if (!token){ $("#tokInput").focus(); return; }
   $("#tokSave").disabled = true; $("#tokErr").textContent = "Checking...";
@@ -828,14 +915,30 @@ refresh(); setInterval(refresh, 1000);
 """
 
 
+class Server(ThreadingHTTPServer):
+    # On Windows, SO_REUSEADDR lets a second copy share the port with an old one that's still
+    # running, so the browser keeps talking to the old version. Fail loudly instead.
+    allow_reuse_address = platform.system() != "Windows"
+
+
 def main() -> None:
     store.connect()
     load_jobs()
+    url = config.base_url()
+    try:
+        server = Server((HOST, PORT), Handler)
+    except OSError as exc:
+        print(f"! Can't start on port {PORT}: {exc}")
+        print(f"  Another copy of the app is probably still running at {url}. Close it (Ctrl+C in its")
+        print("  terminal) and start again, or set MUSICDL_PORT in .env to use a different port.")
+        sys.exit(1)
     threading.Thread(target=worker, daemon=True).start()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    url = f"http://{HOST}:{PORT}"
     print(f"Drop & Download running at {url}  (Ctrl+C to stop)")
     print(f"Saved data: {config.DB_PATH}")
+    for a in accounts.status():
+        state = (f"connected as {a['displayName']}" if a["connected"]
+                 else "ready to log in" if a["loginConfigured"] else "login needs a one-time setup (see the app)")
+        print(f"{a['name']}: {state}")
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
