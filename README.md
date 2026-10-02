@@ -8,7 +8,7 @@ and [scdl](https://github.com/scdl-org/scdl) (SoundCloud links).
 
 ## Setup
 
-Requires Python 3.9+.
+Requires Python 3.9+ and Node.js 18+ (for building the React frontend).
 
 ```bash
 git clone <your-repo-url>
@@ -16,6 +16,8 @@ cd <repo-folder>
 python -m venv .venv
 # Windows: .venv\Scripts\activate    Mac/Linux: source .venv/bin/activate
 pip install -r requirements.txt
+npm --prefix frontend install
+npm --prefix frontend run build
 spotdl --download-ffmpeg
 ```
 
@@ -30,9 +32,21 @@ Optional: copy `.env.example` to `.env` and add your own Spotify API keys
 python app.py
 ```
 
-Opens at http://127.0.0.1:8765. Drag links in from the Spotify app, a browser tab or SoundCloud,
+Opens at http://127.0.0.1:8765. The FastAPI backend serves the built React app from the same origin.
+Drag links in from the Spotify app, a browser tab or SoundCloud,
 drop a `.txt` file of links, or paste links / "Artist - Title" searches.
 Use **Change folder** to pick an existing folder or create a new one.
+
+**Frontend development**
+
+Run `python app.py` from the project root, then in a second terminal run:
+
+```bash
+npm --prefix frontend run dev
+```
+
+Open http://127.0.0.1:5173. Vite proxies API and OAuth requests to FastAPI. For normal use,
+build the frontend once with `npm --prefix frontend run build`, then `python app.py` serves everything.
 
 **Command line**
 
@@ -87,14 +101,16 @@ the saved login. The command line uses connected accounts too (`--no-account` to
 ## How it works
 
 ```
-browser UI ──HTTP──> app.py ──> musicdl.py ──> spotDL / scdl (download + tag)
-                       │   └──> accounts.py ──> Spotify / SoundCloud (OAuth login, your library)
-                       └──────> store.py ────> ~/.musicdl/musicdl.db (SQLite)
+React UI ──HTTP──> FastAPI (`api.py`) ──> musicdl.py ──> spotDL / scdl (download + tag)
+                         │   └──> accounts.py ──> Spotify / SoundCloud (OAuth login, your library)
+                         └──────> store.py ────> ~/.musicdl/musicdl.db (SQLite)
 ```
 
 | File          | Role                                                                    |
 |---------------|-------------------------------------------------------------------------|
-| `app.py`      | Local web server + page, download queue and worker                      |
+| `app.py`      | Backwards-compatible launcher for the local FastAPI server               |
+| `api.py`      | FastAPI routes, download queue/worker, OAuth callbacks, and built UI host |
+| `frontend/`   | React + Vite user interface                                              |
 | `musicdl.py`  | Classifies links and runs spotDL / scdl (also the CLI)                  |
 | `accounts.py` | OAuth 2 + PKCE login, token refresh, listing your playlists / likes     |
 | `browser_login.py` | SoundCloud login window (Playwright) that captures the website login |

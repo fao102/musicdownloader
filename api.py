@@ -1,0 +1,430 @@
+"""FastAPI backend for the local music downloader web app."""
+from __future__ import annotations
+
+import os
+import platform
+import queue
+import re
+import shutil
+import string
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+import accounts
+import browser_login
+import config
+import musicdl
+import store
+
+HOST, PORT = config.HOST, config.PORT
+DEFAULT_OUT = config.DEFAULT_OUT
+LOG_LIMIT = 500
+LOG_SAVE_EVERY = 3.0
+DONE_RE = re.compile(r'^(Downloaded "|Skipping |.*already (downloaded|exists))', re.I)
+TOTAL_RE = re.compile(r"Found (\d+) songs? in", re.I)
+BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+SERVICES = set(accounts.SERVICES)
+jobs: dict[int, dict[str, Any]] = {}
+jobs_lock = threading.Lock()
+work: queue.Queue[int] = queue.Queue()
+tools: dict[str, list[str] | None] = {}
+_worker_started = False
+
+
+def get_tool(name: str):
+    if name not in tools or tools[name] is None:
+        tools[name] = musicdl.find_cmd(name)
+    return tools[name]
+
+
+def set_job(job: dict, **fields) -> None:
+    job.update(fields)
+    store.update_job(job["id"], **fields)
+
+
+def load_jobs() -> None:
+    with jobs_lock:
+        for job in store.load_jobs():
+            jobs[job["id"]] = job
+            if job["status"] == "running":
+                set_job(job, status="queued", started=None,
+                        log=job["log"] + ["(app restarted - resuming this download)"])
+        pending = sorted(jid for jid, job in jobs.items() if job["status"] == "queued")
+    for jid in pending:
+        work.put(jid)
+
+
+def worker() -> None:
+    while True:
+        jid = work.get()
+        with jobs_lock:
+            job = jobs.get(jid)
+            if not job or job["status"] != "queued":
+                continue
+            set_job(job, status="running", started=time.time())
+        last_save = [time.time()]
+
+        def log(line: str, job=job) -> None:
+            with jobs_lock:
+                job["log"].append(line)
+                del job["log"][:-LOG_LIMIT]
+                if DONE_RE.search(line.strip()):
+                    job["done"] += 1
+                match = TOTAL_RE.search(line)
+                if match:
+                    job["total"] = int(match.group(1))
+                if time.time() - last_save[0] > LOG_SAVE_EVERY:
+                    last_save[0] = time.time()
+                    store.update_job(job["id"], log=job["log"], done=job["done"], total=job["total"])
+
+        classified = musicdl.classify(job["input"])
+        output = Path(job["output"]).expanduser().resolve()
+        try:
+            tokens = accounts.tokens_for_downloads(log=log)
+            if classified.source in {"spotify", "search"}:
+                cmd = get_tool("spotdl")
+                ok = bool(cmd) and musicdl.download_spotify(
+                    classified, cmd, output, job["format"], "320k", 4, log=log,
+                    split=job["split"], auth_token=tokens.get("spotify"))
+                if not cmd:
+                    log("! spotdl is not installed. Run: pip install spotdl")
+            else:
+                cmd = get_tool("scdl")
+                ok = bool(cmd) and musicdl.download_soundcloud(
+                    classified, cmd, output, job["format"], log=log, split=job["split"],
+                    auth_token=tokens.get("soundcloud"),
+                    on_token_rejected=lambda: accounts.mark_needs_login("soundcloud"))
+                if not cmd:
+                    log("! scdl is not installed. Run: pip install scdl")
+        except Exception as exc:  # noqa: BLE001
+            log(f"! {exc}")
+            ok = False
+        with jobs_lock:
+            set_job(job, status="done" if ok else "failed", finished=time.time(),
+                    log=job["log"], done=job["done"], total=job["total"])
+
+
+def allowed_hosts() -> set[str]:
+    if HOST in {"0.0.0.0", "::"}:
+        return set()
+    return {f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"[::1]:{PORT}", f"{HOST}:{PORT}"}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global _worker_started
+    store.connect()
+    load_jobs()
+    if not _worker_started:
+        threading.Thread(target=worker, daemon=True, name="musicdl-worker").start()
+        _worker_started = True
+    yield
+
+
+app = FastAPI(title="Drop & Download API", docs_url=None, redoc_url=None,
+              openapi_url=None, lifespan=lifespan)
+frontend_dist = Path(__file__).resolve().parent / "frontend" / "dist"
+
+
+@app.exception_handler(HTTPException)
+async def json_http_error(_: Request, exc: HTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code,
+                        headers=exc.headers)
+
+
+@app.middleware("http")
+async def local_app_security(request: Request, call_next):
+    hosts = allowed_hosts()
+    if hosts and (request.headers.get("host") or "") not in hosts:
+        return Response("forbidden", status_code=403, media_type="text/plain")
+    if request.method == "POST" and request.url.path.startswith("/api/"):
+        content_type = (request.headers.get("content-type") or "").split(";")[0].strip()
+        if content_type != "application/json":
+            return JSONResponse({"error": "Expected JSON."}, status_code=415)
+    return await call_next(request)
+
+
+def open_folder(path: str) -> None:
+    Path(path).mkdir(parents=True, exist_ok=True)
+    if platform.system() == "Windows":
+        os.startfile(path)  # type: ignore[attr-defined]
+    elif platform.system() == "Darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+
+def list_roots() -> list[str]:
+    if platform.system() == "Windows":
+        return [f"{drive}:\\" for drive in string.ascii_uppercase if os.path.exists(f"{drive}:\\")]
+    return ["/"]
+
+
+def browse(path: str | None) -> dict:
+    current = Path(path).expanduser() if path else Path(DEFAULT_OUT)
+    while not current.exists() and current != current.parent:
+        current = current.parent
+    current = current.resolve()
+    try:
+        dirs = []
+        for child in sorted(current.iterdir(), key=lambda item: item.name.lower()):
+            if child.name.startswith((".", "$")):
+                continue
+            try:
+                if child.is_dir():
+                    dirs.append(child.name)
+            except OSError:
+                continue
+    except OSError as exc:
+        return {"path": str(current), "parent": str(current.parent) if current != current.parent else None,
+                "dirs": [], "error": str(exc), "home": str(Path.home()), "roots": list_roots(),
+                "music": str(Path.home() / "Music")}
+    return {"path": str(current), "parent": str(current.parent) if current != current.parent else None,
+            "dirs": dirs, "home": str(Path.home()), "roots": list_roots(),
+            "music": str(Path.home() / "Music")}
+
+
+def auth_error(exc: accounts.AuthError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def error_body(exc: HTTPException) -> dict:
+    return {"error": exc.detail}
+
+
+@app.get("/api/state")
+def get_state():
+    with jobs_lock:
+        data = [
+            {key: value for key, value in job.items() if key != "log"} | {"log": job["log"][-80:]}
+            for job in sorted(jobs.values(), key=lambda item: -item["id"])
+        ]
+    return {"jobs": data, "defaultOutput": DEFAULT_OUT, "ffmpeg": bool(musicdl.find_ffmpeg())}
+
+
+@app.get("/api/browse")
+def browse_endpoint(path: str | None = Query(default=None)):
+    return browse(path)
+
+
+@app.get("/api/accounts")
+def accounts_endpoint():
+    return {"accounts": accounts.status()}
+
+
+@app.get("/api/accounts/browser-login")
+def browser_login_status():
+    return browser_login.status()
+
+
+@app.get("/api/library")
+def library_endpoint(service: str = Query(default="")):
+    if service not in SERVICES:
+        raise HTTPException(400, "Unknown service.")
+    try:
+        return {"items": accounts.library(service)}
+    except accounts.AuthError as exc:
+        raise auth_error(exc) from exc
+
+
+@app.get("/api/library/tracks")
+def library_tracks_endpoint(service: str = Query(default=""), kind: str = Query(default=""),
+                            id: str = Query(default="")):
+    if service not in SERVICES or kind not in {"liked", "playlist", "uploads"}:
+        raise HTTPException(400, "Unknown library entry.")
+    try:
+        return {"tracks": accounts.library_tracks(service, kind, id)}
+    except accounts.AuthError as exc:
+        raise auth_error(exc) from exc
+
+
+@app.get("/auth/{service}/{step}")
+def auth_endpoint(service: str, step: str, request: Request):
+    if service not in SERVICES or step not in {"login", "callback"}:
+        raise HTTPException(404, "not found")
+    dev_frontends = {"http://127.0.0.1:5173", "http://localhost:5173"}
+    try:
+        if step == "login":
+            response = RedirectResponse(accounts.login_url(service), status_code=302)
+            if request.headers.get("x-musicdl-frontend-url") in dev_frontends:
+                response.set_cookie("musicdl_frontend", request.headers["x-musicdl-frontend-url"],
+                                    max_age=600, httponly=True, samesite="lax")
+            return response
+        acc = accounts.complete_login(service, dict(request.query_params))
+        return_to = _auth_return_origin(request, dev_frontends)
+        response = RedirectResponse(f"{return_to}/?connected={service}&as={quote(acc['display_name'] or '')}", status_code=302)
+    except accounts.AuthError as exc:
+        return_to = _auth_return_origin(request, dev_frontends)
+        response = RedirectResponse(f"{return_to}/?auth_error={quote(str(exc))}&service={service}", status_code=302)
+    response.delete_cookie("musicdl_frontend")
+    return response
+
+
+def _auth_return_origin(request: Request, dev_frontends: set[str]) -> str:
+    configured = os.environ.get("MUSICDL_FRONTEND_URL", "").rstrip("/")
+    candidate = configured or request.cookies.get("musicdl_frontend", "")
+    if candidate in dev_frontends:
+        return candidate
+    if not (frontend_dist / "index.html").is_file():
+        return "http://127.0.0.1:5173"
+    return ""
+
+
+@app.post("/api/accounts/browser-login")
+def browser_login_action(body: dict = Body(default={} )):
+    if body.get("cancel"):
+        browser_login.cancel()
+        return browser_login.status()
+    return browser_login.start()
+
+
+@app.post("/api/accounts/disconnect")
+def disconnect_account(body: dict = Body(default={} )):
+    service = body.get("service")
+    if service in SERVICES:
+        accounts.disconnect(service)
+        if service == "soundcloud":
+            browser_login.forget_profile()
+    return {"ok": True, "accounts": accounts.status()}
+
+
+@app.post("/api/accounts/setup")
+def setup_account(body: dict = Body(default={} )):
+    try:
+        accounts.save_client_credentials(str(body.get("service", "")), str(body.get("clientId", "")),
+                                         str(body.get("clientSecret", "")))
+        return {"ok": True, "accounts": accounts.status()}
+    except accounts.AuthError as exc:
+        raise auth_error(exc) from exc
+
+
+@app.post("/api/accounts/token")
+def connect_token(body: dict = Body(default={} )):
+    try:
+        acc = accounts.connect_with_token(str(body.get("service", "")), str(body.get("token", "")))
+        return {"ok": True, "displayName": acc["display_name"], "accounts": accounts.status()}
+    except accounts.AuthError as exc:
+        raise auth_error(exc) from exc
+
+
+@app.post("/api/jobs")
+def add_jobs(body: dict = Body(default={} )):
+    raw_items = body.get("items", [])
+    items = [str(item).strip() for item in raw_items if str(item).strip()] if isinstance(raw_items, list) else []
+    titles = body.get("titles") if isinstance(body.get("titles"), dict) else {}
+    fmt = body.get("format", "mp3")
+    if fmt not in {"mp3", "flac", "m4a", "opus", "ogg", "wav"}:
+        fmt = "mp3"
+    output = body.get("output") or DEFAULT_OUT
+    split = bool(body.get("split", False))
+    folder = BAD_NAME.sub("", str(body.get("folder") or "")).strip(" .")[:120]
+    if folder:
+        source = musicdl.classify(items[0]).source if items else ""
+        subfolder = ("SoundCloud" if source == "soundcloud" else "Spotify") if split else ""
+        output = str(Path(output, subfolder, folder)) if subfolder else str(Path(output, folder))
+        split = False
+    added = []
+    with jobs_lock:
+        active = {job["input"] for job in jobs.values() if job["status"] in {"queued", "running"}}
+        for item in dict.fromkeys(items):
+            if item in active:
+                continue
+            classified = musicdl.classify(item)
+            title = titles.get(item)
+            job = {"input": item, "title": str(title)[:200] if title else None,
+                   "source": classified.source, "kind": classified.kind, "format": fmt,
+                   "output": str(output), "split": split, "status": "queued", "done": 0,
+                   "total": None, "log": [], "added": time.time(), "started": None, "finished": None}
+            job["id"] = store.insert_job(job)
+            jobs[job["id"]] = job
+            added.append(job["id"])
+    for jid in added:
+        work.put(jid)
+    return {"added": added}
+
+
+@app.post("/api/cancel")
+def cancel_job(body: dict = Body(default={} )):
+    try:
+        jid = int(body.get("id", 0))
+    except (TypeError, ValueError):
+        jid = 0
+    with jobs_lock:
+        job = jobs.get(jid)
+        if job and job["status"] == "queued":
+            set_job(job, status="cancelled")
+    return {"ok": True}
+
+
+@app.post("/api/retry")
+def retry_job(body: dict = Body(default={} )):
+    try:
+        jid = int(body.get("id", 0))
+    except (TypeError, ValueError):
+        jid = 0
+    with jobs_lock:
+        job = jobs.get(jid)
+        if job and job["status"] in {"failed", "cancelled"}:
+            set_job(job, status="queued", done=0, total=None, log=[], started=None, finished=None)
+            work.put(job["id"])
+    return {"ok": True}
+
+
+@app.post("/api/clear")
+def clear_finished():
+    with jobs_lock:
+        finished = [jid for jid, job in jobs.items() if job["status"] in {"done", "failed", "cancelled"}]
+        for jid in finished:
+            del jobs[jid]
+        store.delete_jobs(finished)
+    return {"ok": True}
+
+
+@app.post("/api/mkdir")
+def make_directory(body: dict = Body(default={} )):
+    name = str(body.get("name", "")).strip()
+    parent = Path(str(body.get("path") or DEFAULT_OUT)).expanduser()
+    if not name or BAD_NAME.search(name) or name in {".", ".."}:
+        raise HTTPException(400, "That folder name isn't allowed.")
+    try:
+        new = parent / name
+        new.mkdir(parents=True, exist_ok=True)
+        return {"ok": True, "path": str(new.resolve())}
+    except OSError as exc:
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/open")
+def open_output(body: dict = Body(default={} )):
+    try:
+        open_folder(str(Path(body.get("output") or DEFAULT_OUT).expanduser()))
+        return {"ok": True}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, str(exc)) from exc
+
+
+if (frontend_dist / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=frontend_dist / "assets"), name="assets")
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def frontend(path: str):
+    if path.startswith(("api/", "auth/")):
+        raise HTTPException(404, "not found")
+    index = frontend_dist / "index.html"
+    if index.is_file():
+        requested = (frontend_dist / path).resolve() if path else index
+        if path and requested.is_relative_to(frontend_dist.resolve()) and requested.is_file():
+            return FileResponse(requested)
+        return FileResponse(index)
+    return JSONResponse({"error": "React frontend is not built. Run the frontend development server or build frontend/dist."},
+                        status_code=503)
