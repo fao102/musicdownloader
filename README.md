@@ -113,3 +113,13 @@ never written to the job logs.
 - Spotify audio is matched and downloaded from YouTube Music, then tagged with Spotify metadata.
 - Private SoundCloud tracks need a connected account; Go+ tracks may still be unavailable.
 - For personal use. Respect artists' rights and the terms of the services you download from.
+
+## Troubleshooting
+
+- **SoundCloud: "Error while reading config file ... scdl.cfg"** - scdl expects a settings file at
+  `~/.config/scdl/scdl.cfg`. The app now creates it automatically before every SoundCloud download.
+- **HTTP Error 403 / Forbidden** - on SoundCloud, the app automatically fetches a fresh SoundCloud
+  client ID and retries once. If it still fails, update the downloaders
+  (`pip install -U scdl spotdl yt-dlp curl_cffi`) and press **Retry**. A SoundCloud token that has
+  expired also causes 403s: disconnect and reconnect it. For Spotify songs (downloaded from YouTube),
+  recent YouTube changes also need [Deno](https://deno.com) installed so yt-dlp can run YouTube's player code.

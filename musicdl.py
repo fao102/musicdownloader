@@ -131,8 +131,9 @@ def redact(cmd: list[str]) -> list[str]:
     return [("***" if i and cmd[i - 1] in SECRET_FLAGS else c) for i, c in enumerate(cmd)]
 
 
-def run(cmd: list[str], log=None) -> bool:
-    """Run a command. With `log`, stream its output line by line to that callback."""
+def run(cmd: list[str], log=None, seen: list[str] | None = None) -> bool:
+    """Run a command. With `log`, stream its output line by line to that callback
+    (and keep a copy of the lines in `seen`, if given)."""
     shown = "  $ " + " ".join(f'"{c}"' if " " in c else c for c in redact(cmd))
     (log or print)(shown)
     try:
@@ -145,6 +146,8 @@ def run(cmd: list[str], log=None) -> bool:
             line = line.rstrip()
             if line:
                 log(line)
+                if seen is not None:
+                    seen.append(line)
         return proc.wait() == 0
     except KeyboardInterrupt:
         raise
@@ -184,11 +187,103 @@ def download_spotify(job: Job, spotdl: list[str], out: Path, fmt: str,
     elif job.clean == "saved":
         (log or print)("! Liked Songs needs your Spotify account. Connect it in the app first.")
         return False
-    return run(cmd, log)
+    lines: list[str] = []
+    ok = run(cmd, log or print, lines)
+    if not ok and any(FORBIDDEN_RE.search(line) for line in lines):
+        for hint in YOUTUBE_403_HINT:
+            (log or print)(hint)
+    return ok
+
+
+# --------------------------------------------------------------------------- #
+# SoundCloud config and 403 handling
+# --------------------------------------------------------------------------- #
+
+FORBIDDEN_RE = re.compile(r"HTTP Error 403|403 Client Error|\b403:? Forbidden", re.I)
+
+YOUTUBE_403_HINT = [
+    "! YouTube refused the download (HTTP 403). This is almost always an outdated downloader:",
+    "    pip install -U spotdl yt-dlp",
+    "  Newer YouTube changes also need a JavaScript runtime for yt-dlp: install Deno (https://deno.com),",
+    "  then restart the app and press Retry.",
+]
+SOUNDCLOUD_403_HINT = [
+    "! SoundCloud still refused the download (HTTP 403). Things to try:",
+    "    pip install -U scdl yt-dlp curl_cffi      (SoundCloud blocks outdated downloaders)",
+    "  - If you connected SoundCloud with a token, it may have expired: disconnect, reconnect, then Retry.",
+    "  - Private, Go+ or region-locked tracks can't be downloaded from your account / country.",
+]
+
+
+def scdl_config_path() -> Path:
+    """Where scdl looks for its settings (same rule scdl itself uses)."""
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return Path(base) / "scdl" / "scdl.cfg" if base else Path.home() / ".config" / "scdl" / "scdl.cfg"
+
+
+def _scdl_default_config() -> str:
+    """scdl's own default settings file, so a config we create matches what scdl expects."""
+    try:
+        import importlib.util  # noqa: PLC0415
+        spec = importlib.util.find_spec("scdl")
+        if spec and spec.origin:
+            default = Path(spec.origin).with_name("scdl.cfg")
+            if default.is_file():
+                return default.read_text(encoding="utf-8")
+    except (ImportError, OSError, ValueError):
+        pass
+    return ("[scdl]\nclient_id =\nauth_token =\npath = .\n"
+            "name_format = [%(id)s] %(uploader)s - %(title)s.%(ext)s\n"
+            "playlist_name_format = %(playlist_index)s. %(uploader)s - %(title)s.%(ext)s\n")
+
+
+def ensure_scdl_config(log=None) -> Path:
+    """scdl reads ~/.config/scdl/scdl.cfg and errors if it's missing. Create it (from scdl's
+    defaults) when it doesn't exist or is unreadable, so scdl starts cleanly every time."""
+    import configparser  # noqa: PLC0415
+    path = scdl_config_path()
+    parser = configparser.RawConfigParser()
+    try:
+        if path.is_file() and parser.read(path, encoding="utf-8") and parser.has_section("scdl"):
+            return path
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.replace(path.with_name("scdl.cfg.broken"))   # keep the old one for reference
+        path.write_text(_scdl_default_config(), encoding="utf-8")
+        (log or print)(f"  Created SoundCloud downloader settings: {path}")
+    except OSError as exc:
+        (log or print)(f"! Couldn't create {path}: {exc}")
+    return path
+
+
+def reset_soundcloud_client_id(log=None) -> None:
+    """Forget the cached SoundCloud client_id (in scdl's config and yt-dlp's cache) so a fresh one
+    is fetched. A stale or blocked client_id is the usual cause of SoundCloud 403 errors."""
+    import configparser  # noqa: PLC0415
+    path = ensure_scdl_config(log)
+    parser = configparser.RawConfigParser()
+    try:
+        parser.read(path, encoding="utf-8")
+        if parser.get("scdl", "client_id", fallback=""):
+            parser.set("scdl", "client_id", "")
+            with open(path, "w", encoding="utf-8") as f:
+                parser.write(f)
+    except (configparser.Error, OSError) as exc:
+        (log or print)(f"! Couldn't reset {path}: {exc}")
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "yt-dlp" / "soundcloud"
+    try:
+        (cache / "client_id.json").unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None, split: bool = True,
                         auth_token: str | None = None) -> bool:
+    log = log or print
+    ensure_scdl_config(log)
     folder = out / "SoundCloud" if split else out
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -209,7 +304,21 @@ def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None
         cmd.append("--flac")
     if auth_token:
         cmd += ["--auth-token", auth_token]              # your private tracks / likes
-    return run(cmd, log)
+    lines: list[str] = []
+    if run(cmd, log, lines):
+        return True
+    if not any(FORBIDDEN_RE.search(line) for line in lines):
+        return False
+    # 403: get a fresh client_id and try once more (finished tracks are skipped, so this is cheap).
+    log("! SoundCloud refused the request (403). Getting a fresh SoundCloud client ID and retrying...")
+    reset_soundcloud_client_id(log)
+    lines.clear()
+    if run(cmd, log, lines):
+        return True
+    if any(FORBIDDEN_RE.search(line) for line in lines):
+        for hint in SOUNDCLOUD_403_HINT:
+            log(hint)
+    return False
 
 
 # --------------------------------------------------------------------------- #
