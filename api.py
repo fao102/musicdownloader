@@ -20,10 +20,12 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 
 import accounts
+import autostart
 import browser_login
 import config
 import musicdl
 import store
+import watcher
 
 HOST, PORT = config.HOST, config.PORT
 DEFAULT_OUT = config.DEFAULT_OUT
@@ -32,6 +34,7 @@ LOG_SAVE_EVERY = 3.0
 DONE_RE = re.compile(r'^(Downloaded "|Skipping |.*already (downloaded|exists))', re.I)
 TOTAL_RE = re.compile(r"Found (\d+) songs? in", re.I)
 BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+FORMATS = {"mp3", "flac", "m4a", "opus", "ogg", "wav"}
 SERVICES = set(accounts.SERVICES)
 jobs: dict[int, dict[str, Any]] = {}
 jobs_lock = threading.Lock()
@@ -49,6 +52,44 @@ def get_tool(name: str):
 def set_job(job: dict, **fields) -> None:
     job.update(fields)
     store.update_job(job["id"], **fields)
+
+
+def queue_items(items: list[str], titles: dict | None = None, folder: str = "", fmt: str = "mp3",
+                output: str | None = None, split: bool = False) -> tuple[dict[str, int], list[int]]:
+    """Add downloads to the queue. Returns ({item: job id}, ids of newly added jobs). Items already
+    queued or downloading aren't added twice; they map to their existing job.
+    Used by POST /api/jobs and by the playlist watcher."""
+    titles = titles or {}
+    fmt = fmt if fmt in FORMATS else "mp3"
+    output = output or DEFAULT_OUT
+    # Songs picked from a playlist go into a folder named after it, like a whole playlist does.
+    folder = BAD_NAME.sub("", str(folder or "")).strip(" .")[:120]
+    if folder:
+        source = musicdl.classify(items[0]).source if items else ""
+        subfolder = ("SoundCloud" if source == "soundcloud" else "Spotify") if split else ""
+        output = str(Path(output, subfolder, folder)) if subfolder else str(Path(output, folder))
+        split = False
+    ids: dict[str, int] = {}
+    added: list[int] = []
+    with jobs_lock:
+        active = {job["input"]: job["id"] for job in jobs.values() if job["status"] in {"queued", "running"}}
+        for item in dict.fromkeys(items):
+            if item in active:
+                ids[item] = active[item]
+                continue
+            classified = musicdl.classify(item)
+            title = titles.get(item)
+            job = {"input": item, "title": str(title)[:200] if title else None,
+                   "source": classified.source, "kind": classified.kind, "format": fmt,
+                   "output": str(output), "split": split, "status": "queued", "done": 0,
+                   "total": None, "log": [], "added": time.time(), "started": None, "finished": None}
+            job["id"] = store.insert_job(job)
+            jobs[job["id"]] = job
+            ids[item] = job["id"]
+            added.append(job["id"])
+    for jid in added:
+        work.put(jid)
+    return ids, added
 
 
 def load_jobs() -> None:
@@ -111,6 +152,7 @@ def worker() -> None:
         with jobs_lock:
             set_job(job, status="done" if ok else "failed", finished=time.time(),
                     log=job["log"], done=job["done"], total=job["total"])
+        watcher.job_finished(job["id"], "done" if ok else "failed")
 
 
 def allowed_hosts() -> set[str]:
@@ -126,6 +168,9 @@ async def lifespan(_: FastAPI):
     load_jobs()
     if not _worker_started:
         threading.Thread(target=worker, daemon=True, name="musicdl-worker").start()
+        # Re-check watched playlists on their schedule and queue new songs (watcher.py).
+        watcher.start(lambda items, titles, folder, fmt, output, split:
+                      queue_items(items, titles, folder, fmt, output, split)[0])
         _worker_started = True
     yield
 
@@ -321,34 +366,8 @@ def add_jobs(body: dict = Body(default={} )):
     raw_items = body.get("items", [])
     items = [str(item).strip() for item in raw_items if str(item).strip()] if isinstance(raw_items, list) else []
     titles = body.get("titles") if isinstance(body.get("titles"), dict) else {}
-    fmt = body.get("format", "mp3")
-    if fmt not in {"mp3", "flac", "m4a", "opus", "ogg", "wav"}:
-        fmt = "mp3"
-    output = body.get("output") or DEFAULT_OUT
-    split = bool(body.get("split", False))
-    folder = BAD_NAME.sub("", str(body.get("folder") or "")).strip(" .")[:120]
-    if folder:
-        source = musicdl.classify(items[0]).source if items else ""
-        subfolder = ("SoundCloud" if source == "soundcloud" else "Spotify") if split else ""
-        output = str(Path(output, subfolder, folder)) if subfolder else str(Path(output, folder))
-        split = False
-    added = []
-    with jobs_lock:
-        active = {job["input"] for job in jobs.values() if job["status"] in {"queued", "running"}}
-        for item in dict.fromkeys(items):
-            if item in active:
-                continue
-            classified = musicdl.classify(item)
-            title = titles.get(item)
-            job = {"input": item, "title": str(title)[:200] if title else None,
-                   "source": classified.source, "kind": classified.kind, "format": fmt,
-                   "output": str(output), "split": split, "status": "queued", "done": 0,
-                   "total": None, "log": [], "added": time.time(), "started": None, "finished": None}
-            job["id"] = store.insert_job(job)
-            jobs[job["id"]] = job
-            added.append(job["id"])
-    for jid in added:
-        work.put(jid)
+    _, added = queue_items(items, titles, str(body.get("folder") or ""), body.get("format", "mp3"),
+                           body.get("output") or DEFAULT_OUT, bool(body.get("split", False)))
     return {"added": added}
 
 
@@ -362,6 +381,7 @@ def cancel_job(body: dict = Body(default={} )):
         job = jobs.get(jid)
         if job and job["status"] == "queued":
             set_job(job, status="cancelled")
+            watcher.job_finished(job["id"], "cancelled")
     return {"ok": True}
 
 
@@ -375,6 +395,7 @@ def retry_job(body: dict = Body(default={} )):
         job = jobs.get(jid)
         if job and job["status"] in {"failed", "cancelled"}:
             set_job(job, status="queued", done=0, total=None, log=[], started=None, finished=None)
+            watcher.job_finished(job["id"], "queued")
             work.put(job["id"])
     return {"ok": True}
 
@@ -410,6 +431,74 @@ def open_output(body: dict = Body(default={} )):
         return {"ok": True}
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, str(exc)) from exc
+
+
+# --------------------------------------------------------------------------- #
+# Watched playlists (watcher.py) and "start when I log in" (autostart.py)
+# --------------------------------------------------------------------------- #
+
+def watch_state() -> dict:
+    return watcher.summary() | {"autostart": autostart.status()}
+
+
+def _watch_id(body: dict) -> int:
+    try:
+        return int(body.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+@app.get("/api/watches")
+def list_watches():
+    return watch_state()
+
+
+@app.post("/api/watches")
+def add_watch(body: dict = Body(default={} )):
+    try:
+        watcher.add(str(body.get("service", "")), str(body.get("kind", "")), str(body.get("listId") or ""),
+                    str(body.get("input", "")), str(body.get("name") or "Playlist"),
+                    body.get("format") if body.get("format") in FORMATS else "mp3",
+                    str(body.get("output") or DEFAULT_OUT), bool(body.get("split")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return watch_state()
+
+
+@app.post("/api/watches/remove")
+def remove_watch(body: dict = Body(default={} )):
+    watcher.remove(_watch_id(body))
+    return watch_state()
+
+
+@app.post("/api/watches/check")
+def check_watch(body: dict = Body(default={} )):
+    watcher.check_soon(_watch_id(body))
+    return watch_state()
+
+
+@app.post("/api/watches/retry")
+def retry_watch(body: dict = Body(default={} )):
+    watcher.retry_failed(_watch_id(body))
+    return watch_state()
+
+
+@app.post("/api/watches/interval")
+def watch_interval(body: dict = Body(default={} )):
+    try:
+        watcher.set_interval_hours(float(body.get("hours") or watcher.DEFAULT_INTERVAL_HOURS))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "That interval isn't valid.") from exc
+    return watch_state()
+
+
+@app.post("/api/autostart")
+def set_autostart(body: dict = Body(default={} )):
+    try:
+        (autostart.enable if body.get("enabled") else autostart.disable)()
+    except OSError as exc:
+        raise HTTPException(500, f"Couldn't change the startup setting: {exc}") from exc
+    return watch_state()
 
 
 if (frontend_dist / "assets").is_dir():

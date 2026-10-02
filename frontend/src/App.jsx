@@ -18,6 +18,15 @@ function extract(text, allowSearch = false) {
   return text.split(/\n|;/).map((item) => item.trim()).filter(Boolean);
 }
 
+function ago(seconds) {
+  if (!seconds) return 'never';
+  const diff = Math.round(Date.now() / 1000 - seconds); const size = Math.abs(diff);
+  const text = size < 90 ? 'a minute' : size < 5400 ? `${Math.round(size / 60)} min` : size < 129600 ? `${Math.round(size / 3600)} h` : `${Math.round(size / 86400)} days`;
+  return diff >= 0 ? `${text} ago` : `in ${text}`;
+}
+const intervalLabel = (hours) => hours === 168 ? 'week' : `${hours} hour${hours === 1 ? '' : 's'}`;
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
 function Modal({ title, children, onClose, className = '' }) {
   return <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
     <section className={`dialog ${className}`} role="dialog" aria-modal="true" aria-label={title}>
@@ -57,6 +66,8 @@ function App() {
   const [libraryFilter, setLibraryFilter] = useState('');
   const [libraryError, setLibraryError] = useState('');
   const [libraryLoading, setLibraryLoading] = useState(false);
+  const [watchState, setWatchState] = useState({ watches: [], intervalHours: 12, choices: [], autostart: {} });
+  const [openFailures, setOpenFailures] = useState(() => new Set());
   const dragDepth = useRef(0);
   const trackRequestId = useRef(0);
   const [dragging, setDragging] = useState(false);
@@ -109,6 +120,35 @@ function App() {
     if (params.has('auth_error')) notify(`Couldn't connect: ${params.get('auth_error')}`, 7000);
     if (params.has('connected') || params.has('auth_error')) history.replaceState(null, '', '/');
   }, [notify]);
+
+  /* watched playlists: re-checked on a schedule, new songs queued automatically (watcher.py) */
+  const loadWatches = useCallback(async () => {
+    try { setWatchState(await request('/api/watches')); } catch { /* backend may be restarting */ }
+  }, []);
+  useEffect(() => {
+    void loadWatches();
+    const timer = setInterval(() => { void loadWatches(); }, 5000);
+    return () => clearInterval(timer);
+  }, [loadWatches]);
+  const watchPost = async (path, body) => {
+    try {
+      setWatchState(await request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
+      return true;
+    } catch (error) { notify(error.message, 5000); return false; }
+  };
+  const refreshSoon = () => setTimeout(() => { void loadWatches(); void refresh().catch(() => {}); }, 1500);
+  const watchFor = (service, entry) => watchState.watches.find((watch) => watch.service === service && watch.input === entry.input);
+  const toggleWatch = async (entry) => {
+    const existing = watchFor(libraryService, entry);
+    if (existing) {
+      if (!window.confirm(`Stop watching "${entry.name}"? Songs already downloaded stay where they are.`)) return;
+      if (await watchPost('/api/watches/remove', { id: existing.id })) notify(`Stopped watching ${entry.name}`);
+      return;
+    }
+    const ok = await watchPost('/api/watches', { service: libraryService, kind: entry.kind, listId: entry.id || '', input: entry.input,
+      name: entry.name, format, output: outDir || snapshot.defaultOutput, split });
+    if (ok) { notify(`Watching ${entry.name}: songs you don't have yet will download now, then new ones every ${watchState.intervalHours} h`, 5000); refreshSoon(); }
+  };
 
   const setOutput = (value) => {
     setOutDir(value);
@@ -335,6 +375,38 @@ function App() {
       </section>
       <label className="check-row"><input type="checkbox" checked={split} onChange={(event) => { setSplit(event.target.checked); try { localStorage.setItem('split', event.target.checked ? '1' : '0'); } catch { /* ignore */ } }} /> Sort into Spotify / SoundCloud subfolders</label>
 
+      {watchState.watches.length > 0 && <section className="watch-section">
+        <div className="section-heading"><div><div className="eyebrow">AUTOMATIC DOWNLOADS</div><h2>Watching <span className="queue-total">{watchState.watches.length}</span></h2></div>
+          <label className="queue-stats">Check for new songs every{' '}
+            <select className="interval-select" value={String(watchState.intervalHours)} onChange={async (event) => { if (await watchPost('/api/watches/interval', { hours: Number(event.target.value) })) notify('Saved'); }}>
+              {(watchState.choices || []).map((hours) => <option key={hours} value={String(hours)}>{intervalLabel(hours)}</option>)}
+            </select></label>
+        </div>
+        <div className="job-list">
+          {watchState.watches.map((watch) => {
+            const due = (watch.next_check || 0) * 1000 <= Date.now();
+            const facts = [`${plural(watch.songs, 'song')} seen`, watch.downloaded ? `${watch.downloaded} downloaded` : '', watch.pending ? `${watch.pending} waiting` : '',
+              watch.failed.length ? `${watch.failed.length} failed` : '', watch.checking ? 'checking now…' : watch.last_checked ? `checked ${ago(watch.last_checked)}` : '',
+              watch.checking ? '' : due ? 'checking soon' : `next ${ago(watch.next_check)}`, watch.last_new ? `last check found ${watch.last_new} new` : ''].filter(Boolean).join(' · ');
+            const failuresOpen = openFailures.has(watch.id);
+            return <article className="job-card watch-card" key={watch.id}>
+              <div className="job-main"><span className={`service-tag ${watch.service}`}>{watch.service}</span>
+                <div className="job-title"><strong title={`Saving to ${watch.output}`}>{watch.name}</strong><small>{facts}</small></div>
+                <button className="button secondary tiny" disabled={watch.checking} onClick={async () => { if (await watchPost('/api/watches/check', { id: watch.id })) { notify('Checking for new songs…'); refreshSoon(); } }}>Check now</button>
+                {watch.failed.length > 0 && <button className="button secondary tiny" onClick={async () => { if (await watchPost('/api/watches/retry', { id: watch.id })) { notify('Trying the failed songs again'); refreshSoon(); } }}>Retry failed ({watch.failed.length})</button>}
+                <button className="button secondary tiny" onClick={() => { if (window.confirm(`Stop watching "${watch.name}"? Songs already downloaded stay where they are.`)) void watchPost('/api/watches/remove', { id: watch.id }); }}>Stop</button>
+              </div>
+              {watch.last_error && <p className="watch-error">Last check failed: {watch.last_error}. Trying again {ago(watch.next_check)}.</p>}
+              {watch.failed.length > 0 && <div className="job-meta"><button className="log-toggle" onClick={() => setOpenFailures((old) => { const next = new Set(old); next.has(watch.id) ? next.delete(watch.id) : next.add(watch.id); return next; })}>
+                {failuresOpen ? 'Hide failed songs −' : `${plural(watch.failed.length, 'song')} didn't download. Not retried automatically +`}</button></div>}
+              {failuresOpen && <ul className="watch-failures">{watch.failed.map((song) => <li key={song.song}>{song.title || song.song}{song.status === 'cancelled' ? ' (cancelled)' : ''}</li>)}</ul>}
+            </article>;
+          })}
+        </div>
+        <label className="check-row"><input type="checkbox" checked={!!watchState.autostart?.enabled} onChange={(event) => void watchPost('/api/autostart', { enabled: event.target.checked })} />
+          Start this app in the background when I log in{watchState.autostart?.system === 'Windows' ? ' to Windows' : ''}, so new songs download even when this page is closed</label>
+      </section>}
+
       <section className="queue-section">
         <div className="section-heading"><div><div className="eyebrow">DOWNLOAD MANAGER</div><h2>Your queue <span className="queue-total">{jobs.length}</span></h2></div>
           <div className="queue-tools"><span className="queue-stats">{jobs.length ? `${counts.running} running · ${counts.queued} queued · ${counts.done} done${counts.failed ? ` · ${counts.failed} failed` : ''}` : 'Ready when you are'}</span>
@@ -413,7 +485,9 @@ function App() {
         {!libraryLoading && !libraryError && !libraryEntry && (filteredItems.length ? filteredItems.map(({ item, index }) => <div className="library-item" key={`${item.input}-${index}`}>
           {item.image ? <img className="cover" src={item.image} alt="" loading="lazy" /> : <span className={`cover ${item.kind === 'liked' ? 'liked-cover' : ''}`}>♫</span>}
           <div className="library-item-copy"><strong>{item.name}</strong><small>{item.count != null ? `${item.count} tracks` : ''}{item.owner ? ` · by ${item.owner}` : ''}</small></div>
-          <button className="button secondary tiny" onClick={() => void openTracks(item)}>Choose songs</button><button className="button tiny" onClick={() => { void add([item.input], { [item.input]: item.name }); }}>Download all</button>
+          <button className="button secondary tiny" onClick={() => void openTracks(item)}>Choose songs</button>
+          <button className={`button tiny ${watchFor(libraryService, item) ? 'watching' : 'secondary'}`} title={`Check this playlist every ${intervalLabel(watchState.intervalHours)} and download new songs automatically`} onClick={() => void toggleWatch(item)}>{watchFor(libraryService, item) ? '● Watching' : 'Watch'}</button>
+          <button className="button tiny" onClick={() => { void add([item.input], { [item.input]: item.name }); }}>Download all</button>
         </div>) : <div className="list-empty">{libraryItems.length ? 'No matches.' : 'Nothing here yet.'}</div>)}
         {!libraryLoading && !libraryError && libraryEntry && (filteredTracks.length ? filteredTracks.map(({ track, index }) => <button className={`track-item ${picked.has(index) ? 'selected' : ''}`} key={`${track.input}-${index}`} onClick={(event) => toggleTrack(index, event.shiftKey)}>
           <span className="track-check">{picked.has(index) ? '✓' : ''}</span><span className="track-number">{index + 1}</span>{track.image ? <img className="cover track-cover" src={track.image} alt="" loading="lazy" /> : <span className="cover track-cover">♫</span>}

@@ -5,6 +5,8 @@ One file, by default ~/.musicdl/musicdl.db (set MUSICDL_DATA to move it), holds:
   * accounts - connected Spotify / SoundCloud logins (tokens + profile info)
   * jobs     - the download queue and history, so it survives restarts
   * settings - values entered in the app (e.g. your Spotify Client ID), so no .env editing is needed
+  * watches / watch_songs - playlists checked automatically for new songs, and every song the
+    watcher has seen with what happened to it (so failed songs aren't retried forever)
 
 The file lives outside the project folder so it never ends up in git, and on Mac/Linux
 it is created readable by your user only, because it contains login tokens.
@@ -21,7 +23,7 @@ from pathlib import Path
 
 import config
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -63,6 +65,36 @@ CREATE TABLE IF NOT EXISTS settings (        -- added in schema version 2
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS watches (         -- added in schema version 3
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    service      TEXT NOT NULL,
+    kind         TEXT NOT NULL,              -- 'playlist' | 'liked' | 'uploads'
+    list_id      TEXT,
+    input        TEXT NOT NULL,              -- the playlist's own link
+    name         TEXT NOT NULL,
+    format       TEXT NOT NULL,              -- download settings captured when you started watching
+    output       TEXT NOT NULL,
+    split        INTEGER NOT NULL DEFAULT 0,
+    created      REAL NOT NULL,
+    last_checked REAL,
+    next_check   REAL,
+    last_new     INTEGER,                    -- songs queued by the last check
+    last_error   TEXT,
+    UNIQUE (service, input)
+);
+
+CREATE TABLE IF NOT EXISTS watch_songs (     -- added in schema version 3
+    watch_id   INTEGER NOT NULL,
+    song       TEXT NOT NULL,                -- the song's own link
+    title      TEXT,
+    status     TEXT NOT NULL,                -- queued | done | failed | cancelled
+    job_id     INTEGER,
+    first_seen REAL NOT NULL,
+    updated    REAL NOT NULL,
+    PRIMARY KEY (watch_id, song)
+);
+CREATE INDEX IF NOT EXISTS watch_songs_job ON watch_songs(job_id);
 """
 
 JOB_FIELDS = ("input", "title", "source", "kind", "format", "output", "split", "status",
@@ -236,3 +268,107 @@ def load_jobs() -> list[dict]:
     with _lock:
         rows = _db().execute("SELECT * FROM jobs ORDER BY id").fetchall()
     return [_job_row(r) for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Watched playlists
+# --------------------------------------------------------------------------- #
+
+WATCH_FIELDS = ("service", "kind", "list_id", "input", "name", "format", "output", "split",
+                "created", "last_checked", "next_check", "last_new", "last_error")
+
+
+def _watch_row(row: sqlite3.Row | None) -> dict | None:
+    if row is None:
+        return None
+    w = dict(row)
+    w["split"] = bool(w["split"])
+    return w
+
+
+def add_watch(**fields) -> dict:
+    """Start watching a playlist (or return the existing watch for the same link)."""
+    data = {k: fields.get(k) for k in WATCH_FIELDS}
+    data["split"] = int(bool(data["split"]))
+    with _lock:
+        row = _db().execute("SELECT * FROM watches WHERE service=? AND input=?",
+                            (data["service"], data["input"])).fetchone()
+        if row:
+            return _watch_row(row)  # type: ignore[return-value]
+        cols = ", ".join(WATCH_FIELDS)
+        marks = ", ".join("?" for _ in WATCH_FIELDS)
+        cur = _db().execute(f"INSERT INTO watches ({cols}) VALUES ({marks})", [data[k] for k in WATCH_FIELDS])
+        return get_watch(int(cur.lastrowid))  # type: ignore[return-value]
+
+
+def get_watch(wid: int) -> dict | None:
+    with _lock:
+        return _watch_row(_db().execute("SELECT * FROM watches WHERE id=?", (wid,)).fetchone())
+
+
+def list_watches() -> list[dict]:
+    with _lock:
+        rows = _db().execute("SELECT * FROM watches ORDER BY name COLLATE NOCASE").fetchall()
+    return [_watch_row(r) for r in rows]  # type: ignore[misc]
+
+
+def update_watch(wid: int, **fields) -> None:
+    fields = {k: (int(bool(v)) if k == "split" else v) for k, v in fields.items() if k in WATCH_FIELDS}
+    if not fields:
+        return
+    sets = ", ".join(f"{k}=?" for k in fields)
+    with _lock:
+        _db().execute(f"UPDATE watches SET {sets} WHERE id=?", [*fields.values(), wid])
+
+
+def delete_watch(wid: int) -> None:
+    with _lock:
+        _db().execute("DELETE FROM watch_songs WHERE watch_id=?", (wid,))
+        _db().execute("DELETE FROM watches WHERE id=?", (wid,))
+
+
+def known_watch_songs(wid: int) -> set[str]:
+    with _lock:
+        rows = _db().execute("SELECT song FROM watch_songs WHERE watch_id=?", (wid,)).fetchall()
+    return {r["song"] for r in rows}
+
+
+def save_watch_songs(wid: int, songs: list[tuple[str, str | None, str, int | None]]) -> None:
+    """Insert or update (song, title, status, job_id) rows for a watch."""
+    now = time.time()
+    with _lock:
+        _db().executemany(
+            "INSERT INTO watch_songs (watch_id, song, title, status, job_id, first_seen, updated) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(watch_id, song) DO UPDATE SET "
+            "title=COALESCE(excluded.title, title), status=excluded.status, job_id=excluded.job_id, "
+            "updated=excluded.updated",
+            [(wid, song, title, status, job_id, now, now) for song, title, status, job_id in songs],
+        )
+
+
+def set_watch_song_status(job_id: int, status: str) -> None:
+    """A download finished / failed / was retried: update every watched song tied to that job."""
+    with _lock:
+        _db().execute("UPDATE watch_songs SET status=?, updated=? WHERE job_id=?",
+                      (status, time.time(), job_id))
+
+
+def watch_songs(wid: int, statuses: tuple[str, ...] | None = None) -> list[dict]:
+    q = "SELECT * FROM watch_songs WHERE watch_id=?"
+    args: list = [wid]
+    if statuses:
+        q += f" AND status IN ({', '.join('?' for _ in statuses)})"
+        args += list(statuses)
+    with _lock:
+        return [dict(r) for r in _db().execute(q + " ORDER BY first_seen, rowid", args).fetchall()]
+
+
+def watch_song_counts() -> dict[int, dict[str, int]]:
+    """{watch_id: {status: count}} for every watch."""
+    with _lock:
+        rows = _db().execute("SELECT watch_id, status, COUNT(*) AS n FROM watch_songs "
+                             "GROUP BY watch_id, status").fetchall()
+    out: dict[int, dict[str, int]] = {}
+    for r in rows:
+        out.setdefault(r["watch_id"], {})[r["status"]] = r["n"]
+    return out
