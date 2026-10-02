@@ -1,0 +1,6 @@
+# Download engines (the app itself only uses the Python standard library)
+spotdl==4.5.2
+scdl==3.0.8
+
+# ffmpeg is also required but isn't a pip package.
+# After installing these, run once:  spotdl --download-ffmpeg

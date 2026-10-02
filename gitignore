@@ -1,0 +1,27 @@
+# Secrets
+.env
+
+# Downloaded music and download history
+downloads/
+*.mp3
+*.flac
+*.m4a
+*.opus
+*.ogg
+*.wav
+.spotdl-archive.txt
+.scdl-archive.txt
+links.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
