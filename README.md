@@ -20,7 +20,7 @@ spotdl --download-ffmpeg
 ```
 
 Optional: copy `.env.example` to `.env` and add your own Spotify API keys
-(recommended for large playlists).
+(recommended for large playlists, and needed to log in with Spotify).
 
 ## Use it
 
@@ -43,6 +43,60 @@ python musicdl.py -i links.txt -o ~/Music -f flac
 
 Re-running the same playlist only downloads tracks you don't already have.
 
+## Connect your accounts
+
+Connecting lets you download **your own** private playlists and liked songs, and browse them
+from **Your library** instead of copying links. Public links work without connecting.
+
+**Spotify**
+
+1. Create a free app at https://developer.spotify.com/dashboard.
+2. In its settings, add the Redirect URI `http://127.0.0.1:8765/auth/spotify/callback`
+   (use your port if you changed `MUSICDL_PORT`).
+3. Put its Client ID in `.env` as `SPOTIFY_CLIENT_ID` (and the secret as `SPOTIFY_CLIENT_SECRET`).
+4. Restart the app and click **Log in with Spotify**.
+
+Spotify apps start in development mode, so only you (and up to a few users you add in the
+dashboard) can log in. That's fine for a personal app.
+
+**SoundCloud**
+
+- With a SoundCloud API app: set `SOUNDCLOUD_CLIENT_ID` / `SOUNDCLOUD_CLIENT_SECRET` and register
+  the Redirect URI `http://127.0.0.1:8765/auth/soundcloud/callback`, then click **Log in with SoundCloud**.
+- Without one (SoundCloud rarely approves new apps): click **Use a token** and paste the
+  `oauth_token` cookie from soundcloud.com while logged in in your browser.
+
+Logins stay connected across restarts; tokens are refreshed automatically. **Disconnect** deletes
+the saved login. The command line uses connected accounts too (`--no-account` to skip), and
+`python musicdl.py spotify:saved` downloads your Spotify Liked Songs.
+
+## How it works
+
+```
+browser UI ──HTTP──> app.py ──> musicdl.py ──> spotDL / scdl (download + tag)
+                       │   └──> accounts.py ──> Spotify / SoundCloud (OAuth login, your library)
+                       └──────> store.py ────> ~/.musicdl/musicdl.db (SQLite)
+```
+
+| File          | Role                                                                    |
+|---------------|-------------------------------------------------------------------------|
+| `app.py`      | Local web server + page, download queue and worker                      |
+| `musicdl.py`  | Classifies links and runs spotDL / scdl (also the CLI)                  |
+| `accounts.py` | OAuth 2 + PKCE login, token refresh, listing your playlists / likes     |
+| `store.py`    | SQLite persistence: `accounts` (logins) and `jobs` (queue + history)    |
+| `config.py`   | Reads settings from the environment / `.env`                            |
+
+**Persistent data.** Everything the app needs to remember lives in one SQLite file,
+`~/.musicdl/musicdl.db` (move it with `MUSICDL_DATA`). It's outside the project folder so it never
+gets committed, and it's readable only by your user on Mac/Linux because it holds login tokens.
+The download queue and history are kept there too, so they survive restarts, and downloads that
+were cut off resume when the app starts again (tracks already downloaded are skipped). Your folder,
+format and subfolder choices are remembered by the browser.
+
+**Security.** The server only listens on `127.0.0.1`, rejects requests addressed to any other host
+name, and only accepts JSON POSTs, so other websites can't drive it or read your library. Tokens are
+never written to the job logs.
+
 ## Supported links
 
 | Source     | Works with                                        |
@@ -50,9 +104,10 @@ Re-running the same playlist only downloads tracks you don't already have.
 | Spotify    | tracks, albums, playlists, artists                |
 | SoundCloud | tracks, sets (playlists), user profiles           |
 | Search     | plain text like `Artist - Title` (via spotDL)     |
+| Your likes | `spotify:saved`, `soundcloud.com/<you>/likes` (connect your account) |
 
 ## Notes
 
 - Spotify audio is matched and downloaded from YouTube Music, then tagged with Spotify metadata.
-- Some SoundCloud tracks (private or Go+) can't be downloaded without an auth token.
+- Private SoundCloud tracks need a connected account; Go+ tracks may still be unavailable.
 - For personal use. Respect artists' rights and the terms of the services you download from.

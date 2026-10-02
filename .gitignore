@@ -1,6 +1,12 @@
 # Secrets
 .env
 
+# App data (connected-account tokens, queue) if MUSICDL_DATA points inside the repo
+*.db
+*.db-wal
+*.db-shm
+.musicdl/
+
 # Downloaded music and download history
 downloads/
 *.mp3

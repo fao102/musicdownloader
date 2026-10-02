@@ -19,8 +19,10 @@ Usage:
   python musicdl.py -i links.txt            # one link/search per line, # for comments
   python musicdl.py "Artist - Song name"    # search (via spotDL)
   python musicdl.py URL -o ~/Music -f flac
+  python musicdl.py spotify:saved           # your Liked Songs (connect Spotify in the app first)
 
 Already-downloaded songs are skipped on re-runs (archive files kept in the output folder).
+Accounts connected in the web app (app.py) are used automatically; pass --no-account to skip.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ SPOTIFY_URL = re.compile(
     r"(track|album|playlist|artist)/([A-Za-z0-9]+)"
 )
 SPOTIFY_URI = re.compile(r"spotify:(track|album|playlist|artist):([A-Za-z0-9]+)")
+SPOTIFY_SAVED = re.compile(r"^spotify:(?:saved|liked)$", re.I)   # your Liked Songs (needs login)
 SOUNDCLOUD_URL = re.compile(
     r"(?:https?://)?(?:www\.|m\.|on\.)?soundcloud\.com/[^\s]+", re.I
 )
@@ -58,6 +61,9 @@ class Job:
 
 def classify(item: str) -> Job:
     item = item.strip()
+
+    if SPOTIFY_SAVED.match(item):
+        return Job(item, "spotify", "collection", "saved")
 
     m = SPOTIFY_URL.search(item) or SPOTIFY_URI.search(item)
     if m:
@@ -117,9 +123,17 @@ def find_ffmpeg() -> str | None:
     return None
 
 
+SECRET_FLAGS = {"--auth-token", "--client-secret"}
+
+
+def redact(cmd: list[str]) -> list[str]:
+    """Hide tokens/secrets so they never show up in logs."""
+    return [("***" if i and cmd[i - 1] in SECRET_FLAGS else c) for i, c in enumerate(cmd)]
+
+
 def run(cmd: list[str], log=None) -> bool:
     """Run a command. With `log`, stream its output line by line to that callback."""
-    shown = "  $ " + " ".join(f'"{c}"' if " " in c else c for c in cmd)
+    shown = "  $ " + " ".join(f'"{c}"' if " " in c else c for c in redact(cmd))
     (log or print)(shown)
     try:
         if log is None:
@@ -140,7 +154,8 @@ def run(cmd: list[str], log=None) -> bool:
 
 
 def download_spotify(job: Job, spotdl: list[str], out: Path, fmt: str,
-                     bitrate: str, threads: int, log=None, split: bool = True) -> bool:
+                     bitrate: str, threads: int, log=None, split: bool = True,
+                     auth_token: str | None = None) -> bool:
     folder = out / "Spotify" if split else out
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -160,10 +175,20 @@ def download_spotify(job: Job, spotdl: list[str], out: Path, fmt: str,
     ]
     if fmt in {"mp3", "m4a", "opus", "ogg"} and bitrate:
         cmd += ["--bitrate", bitrate]
+    client_id, client_secret = os.environ.get("SPOTIFY_CLIENT_ID"), os.environ.get("SPOTIFY_CLIENT_SECRET")
+    if client_id and client_secret:
+        cmd += ["--client-id", client_id, "--client-secret", client_secret]
+    if auth_token:
+        # A connected account: private playlists and Liked Songs ("saved") become available.
+        cmd += ["--user-auth", "--auth-token", auth_token]
+    elif job.clean == "saved":
+        (log or print)("! Liked Songs needs your Spotify account. Connect it in the app first.")
+        return False
     return run(cmd, log)
 
 
-def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None, split: bool = True) -> bool:
+def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None, split: bool = True,
+                        auth_token: str | None = None) -> bool:
     folder = out / "SoundCloud" if split else out
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -182,12 +207,23 @@ def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None
         cmd.append("--onlymp3")
     elif fmt == "flac":
         cmd.append("--flac")
+    if auth_token:
+        cmd += ["--auth-token", auth_token]              # your private tracks / likes
     return run(cmd, log)
 
 
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+
+def account_tokens() -> dict[str, str | None]:
+    """Tokens for the accounts connected in the web app (refreshed if needed). Empty if none."""
+    try:
+        import accounts  # noqa: PLC0415 - optional; keeps this file usable on its own
+    except ImportError:
+        return {}
+    return accounts.tokens_for_downloads(log=print)
+
 
 def read_inputs(args: argparse.Namespace) -> list[str]:
     items = list(args.items)
@@ -214,7 +250,14 @@ def main() -> int:
                    choices=["mp3", "flac", "m4a", "opus", "ogg", "wav"], help="audio format (default: mp3)")
     p.add_argument("-b", "--bitrate", default="320k", help="bitrate for lossy formats (default: 320k)")
     p.add_argument("-t", "--threads", type=int, default=4, help="parallel downloads for spotDL (default: 4)")
+    p.add_argument("--no-account", action="store_true",
+                   help="don't use the Spotify/SoundCloud accounts connected in the web app")
     args = p.parse_args()
+
+    try:
+        import config  # noqa: F401, PLC0415 - loads .env (Spotify API keys etc.) when present
+    except ImportError:
+        pass
 
     items = read_inputs(args)
     if not items:
@@ -235,6 +278,7 @@ def main() -> int:
     if need_scdl and not scdl:
         print("! scdl is not installed: pip install scdl")
 
+    tokens = {} if args.no_account else account_tokens()
     out = Path(args.output).expanduser().resolve()
     results: list[tuple[Job, bool]] = []
 
@@ -242,9 +286,11 @@ def main() -> int:
         label = f"{job.source} {job.kind}"
         print(f"\n[{n}/{len(jobs)}] {label}: {job.raw}")
         if job.source in {"spotify", "search"}:
-            ok = bool(spotdl) and download_spotify(job, spotdl, out, args.format, args.bitrate, args.threads)
+            ok = bool(spotdl) and download_spotify(job, spotdl, out, args.format, args.bitrate, args.threads,
+                                                   auth_token=tokens.get("spotify"))
         else:
-            ok = bool(scdl) and download_soundcloud(job, scdl, out, args.format)
+            ok = bool(scdl) and download_soundcloud(job, scdl, out, args.format,
+                                                    auth_token=tokens.get("soundcloud"))
         results.append((job, ok))
 
     print("\n" + "=" * 60)
