@@ -54,6 +54,7 @@ PROVIDERS = {
 LOGIN_TIMEOUT = 600          # seconds a login attempt stays valid
 REFRESH_MARGIN = 60          # refresh this many seconds before the token expires
 LIBRARY_LIMIT = 1000         # max playlists listed per service
+TRACK_LIMIT = 5000           # max songs listed when opening one playlist
 
 _pending: dict[str, tuple[str, str, float]] = {}   # state -> (service, code_verifier, created)
 _pending_lock = threading.Lock()
@@ -375,6 +376,7 @@ def _spotify_library(token: str) -> list[dict]:
             counts = pl.get("tracks") or pl.get("items") or {}
             items.append({
                 "name": pl.get("name") or "Untitled playlist",
+                "id": pl.get("id"),
                 "input": pl["external_urls"]["spotify"],
                 "count": counts.get("total") if isinstance(counts, dict) else None,
                 "kind": "playlist",
@@ -411,6 +413,7 @@ def _soundcloud_library(token: str) -> list[dict]:
                     continue
                 items.append({
                     "name": pl.get("title") or "Untitled playlist",
+                    "id": str(pl.get("urn") or pl.get("id") or ""),
                     "input": pl["permalink_url"],
                     "count": pl.get("track_count"),
                     "kind": "playlist",
@@ -423,3 +426,119 @@ def _soundcloud_library(token: str) -> list[dict]:
             raise
         # Likes / uploads still work even if the playlist listing doesn't for this token type.
     return items
+
+
+# --------------------------------------------------------------------------- #
+# Songs inside one playlist / liked songs / uploads (to pick individual tracks)
+# --------------------------------------------------------------------------- #
+
+def library_tracks(service: str, kind: str, list_id: str = "") -> list[dict]:
+    """The songs in one library entry. kind: 'liked' | 'playlist' | 'uploads'.
+    Each song: {name, artist, duration (seconds), input (its own link), image}."""
+    token = access_token(service)
+    if not token:
+        raise AuthError(f"Connect your {PROVIDERS[service]['name']} account first.")
+    if kind == "playlist" and not list_id:
+        raise AuthError("Missing playlist id.")
+    if service == "spotify":
+        return _spotify_tracks(token, kind, list_id)
+    return _soundcloud_tracks(token, kind, list_id)
+
+
+def _paged(service: str, url: str | None, token: str, rows_key: str, next_key: str,
+           base: str | None = None) -> list:
+    rows: list = []
+    while url and len(rows) < TRACK_LIMIT:
+        page = _api(service, url, token, base)
+        if isinstance(page, list):           # some SoundCloud endpoints return a bare list
+            return rows + page
+        rows.extend(page.get(rows_key) or [])
+        url = page.get(next_key)
+    return rows[:TRACK_LIMIT]
+
+
+def _spotify_track(t: dict | None) -> dict | None:
+    if not t or t.get("is_local") or t.get("type", "track") != "track":
+        return None
+    url = (t.get("external_urls") or {}).get("spotify")
+    if not url:
+        return None
+    images = (t.get("album") or {}).get("images") or []
+    return {
+        "name": t.get("name") or "Untitled",
+        "artist": ", ".join(a.get("name", "") for a in t.get("artists") or [] if a.get("name")),
+        "duration": round((t.get("duration_ms") or 0) / 1000) or None,
+        "input": url,
+        "image": images[-1].get("url") if images else None,   # smallest cover
+    }
+
+
+def _spotify_tracks(token: str, kind: str, list_id: str) -> list[dict]:
+    if kind == "liked":
+        rows = _paged("spotify", "/me/tracks?limit=50", token, "items", "next")
+    else:
+        try:   # newer API: /items (each row has "item"); older: /tracks (each row has "track")
+            rows = _paged("spotify", f"/playlists/{list_id}/items?limit=100", token, "items", "next")
+        except AuthError as exc:
+            if not str(exc).startswith("404"):
+                raise
+            rows = _paged("spotify", f"/playlists/{list_id}/tracks?limit=100", token, "items", "next")
+    tracks = [_spotify_track(r.get("track") or r.get("item")) for r in rows if r]
+    return [t for t in tracks if t]
+
+
+def _soundcloud_track(t: dict | None) -> dict | None:
+    if not t or not t.get("permalink_url"):
+        return None
+    return {
+        "name": t.get("title") or "Untitled",
+        "artist": (t.get("user") or {}).get("username") or "",
+        "duration": round((t.get("duration") or 0) / 1000) or None,
+        "input": t["permalink_url"],
+        "image": t.get("artwork_url") or (t.get("user") or {}).get("avatar_url"),
+    }
+
+
+def _sc_client_id() -> str:
+    """api-v2 (used with browser tokens) wants a client_id; reuse the one scdl keeps in its config."""
+    try:
+        import configparser  # noqa: PLC0415
+        import musicdl  # noqa: PLC0415
+        parser = configparser.RawConfigParser()
+        parser.read(musicdl.scdl_config_path(), encoding="utf-8")
+        return parser.get("scdl", "client_id", fallback="").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _soundcloud_tracks(token: str, kind: str, list_id: str) -> list[dict]:
+    acc = store.get_account("soundcloud") or {}
+    base = (acc.get("extra") or {}).get("api_base") or PROVIDERS["soundcloud"]["api"]
+    if "api-v2" not in base:
+        # Official API
+        path = {"liked": "/me/likes/tracks", "uploads": "/me/tracks"}.get(kind, f"/playlists/{list_id}/tracks")
+        rows = _paged("soundcloud", path + "?limit=200&linked_partitioning=true", token,
+                      "collection", "next_href", base)
+    else:
+        cid = _sc_client_id()
+        q = f"&client_id={cid}" if cid else ""
+        user_id = (acc.get("extra") or {}).get("id")
+        if kind == "liked":
+            rows = _paged("soundcloud", f"/users/{user_id}/track_likes?limit=200&linked_partitioning=1{q}",
+                          token, "collection", "next_href", base)
+            rows = [r.get("track") for r in rows]
+        elif kind == "uploads":
+            rows = _paged("soundcloud", f"/users/{user_id}/tracks?limit=200&linked_partitioning=1{q}",
+                          token, "collection", "next_href", base)
+        else:
+            rows = _api("soundcloud", f"/playlists/{list_id}?representation=full{q.replace('&', '?', 1)}",
+                        token, base).get("tracks") or []
+            # api-v2 only sends full details for the first few songs; fetch the rest by id.
+            stubs = [str(r["id"]) for r in rows if r.get("id") and not r.get("permalink_url")]
+            full: dict[str, dict] = {}
+            for i in range(0, len(stubs), 50):
+                for t in _api("soundcloud", f"/tracks?ids={','.join(stubs[i:i + 50])}{q}", token, base) or []:
+                    full[str(t.get("id"))] = t
+            rows = [r if r.get("permalink_url") else full.get(str(r.get("id"))) for r in rows]
+    tracks = [_soundcloud_track(r) for r in rows]
+    return [t for t in tracks if t]

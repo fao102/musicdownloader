@@ -48,6 +48,10 @@ Re-running the same playlist only downloads tracks you don't already have.
 Connecting lets you download **your own** private playlists and liked songs, and browse them
 from **Your library** instead of copying links. Public links work without connecting.
 
+In **Your library**, each playlist (and Liked Songs / Likes) has **Download all**, or
+**Choose songs** to open it and tick just the tracks you want (shift-click selects a range,
+the filter box narrows long lists). Picked songs are saved into a folder named after the playlist.
+
 Click **Log in with Spotify** (or SoundCloud) at the top of the page. The first time, the app
 walks you through a one-time setup, because each service needs to know about your copy of the app:
 
@@ -120,6 +124,9 @@ never written to the job logs.
   `~/.config/scdl/scdl.cfg`. The app now creates it automatically before every SoundCloud download.
 - **HTTP Error 403 / Forbidden** - on SoundCloud, the app automatically fetches a fresh SoundCloud
   client ID and retries once. If it still fails, update the downloaders
-  (`pip install -U scdl spotdl yt-dlp curl_cffi`) and press **Retry**. A SoundCloud token that has
+  (`pip install -U scdl spotdl yt-dlp curl_cffi`) and press **Retry**. If SoundCloud rejects your connected
+  login (a 403 from `is_auth_token_valid` in the log), the app downloads without it instead; tokens
+  from **Log in with SoundCloud** (the official API) often aren't accepted by scdl, so for private
+  tracks connect with **Use a token** (your browser's `oauth_token` cookie). A SoundCloud token that has
   expired also causes 403s: disconnect and reconnect it. For Spotify songs (downloaded from YouTube),
   recent YouTube changes also need [Deno](https://deno.com) installed so yt-dlp can run YouTube's player code.
