@@ -125,7 +125,12 @@ def name_jobs(ids: list[int]) -> None:
 
 def load_jobs() -> None:
     with jobs_lock:
-        for job in store.load_jobs():
+        saved = store.load_jobs()
+        # Cancelled items are no longer kept in the queue; clear any left from older versions.
+        store.delete_jobs([job["id"] for job in saved if job["status"] == "cancelled"])
+        for job in saved:
+            if job["status"] == "cancelled":
+                continue
             jobs[job["id"]] = job
             if job["status"] == "running":
                 set_job(job, status="queued", started=None,
@@ -413,12 +418,18 @@ def cancel_job(body: dict = Body(default={} )):
         jid = int(body.get("id", 0))
     except (TypeError, ValueError):
         jid = 0
+    # A cancelled download is removed from the queue entirely (not kept as "cancelled").
     with jobs_lock:
         job = jobs.get(jid)
-        if job and job["status"] == "queued":
-            set_job(job, status="cancelled")
-            watcher.job_finished(job["id"], "cancelled")
-    return {"ok": True}
+        removed = bool(job and job["status"] == "queued")
+        if removed:
+            del jobs[jid]
+            store.delete_jobs([jid])
+    if removed:
+        # A watched playlist still remembers the song as cancelled, so it isn't re-queued on the
+        # next check (it's listed under the playlist with "Retry failed").
+        watcher.job_finished(jid, "cancelled")
+    return {"ok": True, "removed": removed}
 
 
 @app.post("/api/retry")

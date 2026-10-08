@@ -186,6 +186,12 @@ function App() {
     } catch (error) { notify(error.message); return null; }
   };
 
+  // Cancel removes the item from the queue: hide it straight away, then let the backend confirm.
+  const cancelJob = async (id) => {
+    setSnapshot((current) => ({ ...current, jobs: (current.jobs || []).filter((job) => job.id !== id) }));
+    await post('/api/cancel', { id });
+  };
+
   const handleDrop = async (event) => {
     event.preventDefault(); dragDepth.current = 0; setDragging(false);
     if (modal) return;
@@ -432,7 +438,7 @@ function App() {
             return <article className="job-card" key={job.id}>
               <div className="job-main"><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div>
                 <span className={`status ${job.status}`}>{job.status}</span>
-                {job.status === 'queued' && <button className="button secondary tiny" onClick={() => void post('/api/cancel', { id: job.id })}>Cancel</button>}
+                {job.status === 'queued' && <button className="button secondary tiny" onClick={() => void cancelJob(job.id)}>Cancel</button>}
                 {(job.status === 'failed' || job.status === 'cancelled') && <button className="button secondary tiny" onClick={() => void post('/api/retry', { id: job.id })}>Retry</button>}
               </div>
               {(job.status === 'running' || job.status === 'done') && <div className={`progress ${job.status === 'running' && !job.total ? 'indeterminate' : ''}`}><i style={{ width: `${percent}%` }} /></div>}
