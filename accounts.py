@@ -15,11 +15,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import config
@@ -557,3 +558,44 @@ def _soundcloud_tracks(token: str, kind: str, list_id: str) -> list[dict]:
             rows = [r if r.get("permalink_url") else full.get(str(r.get("id"))) for r in rows]
     tracks = [_soundcloud_track(r) for r in rows]
     return [t for t in tracks if t]
+
+
+# --------------------------------------------------------------------------- #
+# Names for pasted / dropped Spotify links (shown as the queue item's title)
+# --------------------------------------------------------------------------- #
+
+SPOTIFY_LINK = re.compile(r"(?:open\.spotify\.com/(?:intl-[a-z]{2}/)?|spotify:)"
+                          r"(track|album|playlist|artist)[/:]([A-Za-z0-9]+)")
+
+
+def spotify_link_name(link: str) -> str | None:
+    """The name of a Spotify playlist / album / artist ("Artist - Title" for a track), or None.
+    Uses your connected account first (so private playlists work), then Spotify's public
+    link preview (oEmbed), which needs no login."""
+    m = SPOTIFY_LINK.search(link or "")
+    if not m:
+        return None
+    kind, item_id = m.group(1), m.group(2)
+    try:
+        token = access_token("spotify")
+    except AuthError:
+        token = None
+    if token:
+        path = {"playlist": f"/playlists/{item_id}?fields=name", "album": f"/albums/{item_id}",
+                "artist": f"/artists/{item_id}", "track": f"/tracks/{item_id}"}[kind]
+        try:
+            data = _api("spotify", path, token)
+            name = (data.get("name") or "").strip()
+            if kind == "track" and name:
+                artists = ", ".join(a.get("name", "") for a in data.get("artists") or [] if a.get("name"))
+                return f"{artists} - {name}" if artists else name
+            if name:
+                return name
+        except Exception:  # noqa: BLE001 - fall back to the public preview
+            pass
+    url = f"https://open.spotify.com/{kind}/{item_id}"
+    try:
+        title = (_http("GET", "https://open.spotify.com/oembed?url=" + quote(url, safe="")).get("title") or "").strip()
+        return title or None
+    except Exception:  # noqa: BLE001 - offline / not found: keep showing the link
+        return None
