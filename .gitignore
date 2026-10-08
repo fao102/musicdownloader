@@ -15,6 +15,7 @@ downloads/
 *.opus
 *.ogg
 *.wav
+*.jpg
 .spotdl-archive.txt
 .scdl-archive.txt
 links.txt
@@ -28,8 +29,8 @@ env/
 
 # React frontend
 frontend/node_modules/
+frontend/build/
 frontend/dist/
-
 # OS / editor
 .DS_Store
 Thumbs.db
