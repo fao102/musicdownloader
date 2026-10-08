@@ -19,6 +19,7 @@ pip install -r requirements.txt
 npm --prefix frontend install
 npm --prefix frontend run build
 spotdl --download-ffmpeg
+spotdl --download-deno
 ```
 
 Optional: copy `.env.example` to `.env` and add your own Spotify API keys
