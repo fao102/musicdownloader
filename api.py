@@ -33,6 +33,8 @@ LOG_LIMIT = 500
 LOG_SAVE_EVERY = 3.0
 DONE_RE = re.compile(r'^(Downloaded "|Skipping |.*already (downloaded|exists))', re.I)
 TOTAL_RE = re.compile(r"Found (\d+) songs? in", re.I)
+# spotDL: "Found 50 songs in Gym Bangers (Playlist)" -> the list's name, if the job has no title yet
+LIST_NAME_RE = re.compile(r"Found \d+ songs? in (.+?) \((?:Playlist|Album|Artist|Saved)\)\s*$", re.I)
 BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 FORMATS = {"mp3", "flac", "m4a", "opus", "ogg", "wav"}
 SERVICES = set(accounts.SERVICES)
@@ -89,7 +91,36 @@ def queue_items(items: list[str], titles: dict | None = None, folder: str = "", 
             added.append(job["id"])
     for jid in added:
         work.put(jid)
+    name_jobs(added)
     return ids, added
+
+
+def name_jobs(ids: list[int]) -> None:
+    """Give pasted / dropped Spotify links a readable title (the playlist / album / song name)
+    instead of showing the raw link. Runs in the background so queueing stays instant."""
+    todo = []
+    with jobs_lock:
+        for jid in ids:
+            job = jobs.get(jid)
+            if job and not job.get("title") and job["source"] == "spotify":
+                todo.append((jid, job["input"]))
+    if not todo:
+        return
+
+    def run() -> None:
+        names: dict[str, str | None] = {}
+        for jid, link in todo:
+            if link not in names:
+                names[link] = accounts.spotify_link_name(link)
+            name = names[link]
+            if not name:
+                continue
+            with jobs_lock:
+                job = jobs.get(jid)
+                if job and not job.get("title"):
+                    set_job(job, title=name[:200])
+
+    threading.Thread(target=run, daemon=True, name="name-jobs").start()
 
 
 def load_jobs() -> None:
@@ -100,8 +131,10 @@ def load_jobs() -> None:
                 set_job(job, status="queued", started=None,
                         log=job["log"] + ["(app restarted - resuming this download)"])
         pending = sorted(jid for jid, job in jobs.items() if job["status"] == "queued")
+        untitled = [jid for jid, job in jobs.items() if not job.get("title")]
     for jid in pending:
         work.put(jid)
+    name_jobs(untitled)       # older items queued before titles were looked up
 
 
 def worker() -> None:
@@ -123,6 +156,9 @@ def worker() -> None:
                 match = TOTAL_RE.search(line)
                 if match:
                     job["total"] = int(match.group(1))
+                named = LIST_NAME_RE.search(line.strip())
+                if named and not job.get("title"):
+                    set_job(job, title=named.group(1).strip()[:200])
                 if time.time() - last_save[0] > LOG_SAVE_EVERY:
                     last_save[0] = time.time()
                     store.update_job(job["id"], log=job["log"], done=job["done"], total=job["total"])

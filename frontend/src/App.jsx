@@ -27,6 +27,18 @@ function ago(seconds) {
 const intervalLabel = (hours) => hours === 168 ? 'week' : `${hours} hour${hours === 1 ? '' : 's'}`;
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
+// What a queue item is called. Spotify links get their real name from the backend (job.title)
+// a moment after they're queued; until then show what kind of link it is rather than the raw URL.
+const SPOTIFY_KINDS = { playlist: 'playlist', album: 'album', artist: 'artist', track: 'song' };
+function jobLabel(job) {
+  if (job.title) return job.title;
+  if (/^spotify:(saved|liked)$/i.test(job.input)) return 'Spotify Liked Songs';
+  if (job.source === 'search') return job.input;
+  const spotify = job.input.match(/(?:open\.spotify\.com\/(?:intl-[a-z]{2}\/)?|spotify:)(track|album|playlist|artist)[/:]/i);
+  if (spotify) return `Spotify ${SPOTIFY_KINDS[spotify[1].toLowerCase()]}`;
+  return job.input.replace(/^https?:\/\/(www\.)?/, '').replace(/\?.*$/, '');
+}
+
 function Modal({ title, children, onClose, className = '' }) {
   return <div className="overlay" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
     <section className={`dialog ${className}`} role="dialog" aria-modal="true" aria-label={title}>
@@ -416,7 +428,7 @@ function App() {
           {jobs.map((job) => {
             const percent = job.total ? Math.min(100, Math.round(job.done / job.total * 100)) : job.status === 'done' ? 100 : 0;
             const isOpen = openLogs.has(job.id);
-            const label = job.title || (/^spotify:(saved|liked)$/i.test(job.input) ? 'Spotify Liked Songs' : job.source === 'search' ? job.input : job.input.replace(/^https?:\/\/(www\.)?/, '').replace(/\?.*$/, ''));
+            const label = jobLabel(job);
             return <article className="job-card" key={job.id}>
               <div className="job-main"><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div>
                 <span className={`status ${job.status}`}>{job.status}</span>
