@@ -360,8 +360,12 @@ function App() {
           <div className="account-actions">
             {account.connected && !account.needsReconnect && <button className="button small" onClick={() => openLibrary(account.service)}>Your library</button>}
             {account.connected && account.needsReconnect && (account.browserLogin ? <button className="button small" onClick={startBrowserLogin}>Log in again</button> : account.method === 'token' ? <button className="button small" onClick={() => { setToken(''); setTokenError(''); setModal('token'); }}>Paste new token</button> : account.loginConfigured ? <a className="button small" href={`/auth/${account.service}/login`}>Reconnect</a> : <button className="button small" onClick={() => openSetup(account.service)}>Reconnect</button>)}
-            {!account.connected && (account.browserLogin ? <button className="button small" onClick={startBrowserLogin}>Log in with {account.name}</button> : account.loginConfigured ? <a className="button small" href={`/auth/${account.service}/login`}>Log in with {account.name}</a> : <button className="button small" onClick={() => openSetup(account.service)}>Log in with {account.name}</button>)}
-            {!account.connected && account.tokenPaste && <button className="button secondary small" onClick={() => { setToken(''); setTokenError(''); setModal('token'); }}>Other ways</button>}
+            {!account.connected && (account.browserLogin ? <button className="button small" onClick={startBrowserLogin}>Log in with {account.name}</button>
+              : account.loginConfigured ? <a className="button small" href={`/auth/${account.service}/login`}>Log in with {account.name}</a>
+              // No login window (e.g. in Docker) and no API app: connecting with a token is the way in.
+              : account.tokenPaste ? <button className="button small" onClick={() => { setToken(''); setTokenError(''); setModal('token'); }}>Log in with {account.name}</button>
+              : <button className="button small" onClick={() => openSetup(account.service)}>Log in with {account.name}</button>)}
+            {!account.connected && account.tokenPaste && (account.browserLogin || account.loginConfigured) && <button className="button secondary small" onClick={() => { setToken(''); setTokenError(''); setModal('token'); }}>Other ways</button>}
             {account.loginConfigured && !account.browserLogin && <button className="button secondary small" onClick={() => openSetup(account.service)}>Setup</button>}
             {account.connected && <button className="button secondary small" onClick={async () => {
               if (!window.confirm(`Disconnect ${account.name}? The saved login is deleted from this computer.`)) return;
@@ -389,7 +393,7 @@ function App() {
 
       <section className="destination">
         <div className="folder-icon">▰</div><div className="destination-copy"><small>DOWNLOADING TO</small><strong title={outDir || snapshot.defaultOutput}>{outDir || snapshot.defaultOutput || 'Loading…'}</strong></div>
-        <div className="destination-actions"><button className="button secondary small" onClick={showFolderPicker}>Change folder</button><button className="button secondary small" onClick={() => void post('/api/open', { output: outDir })}>Open</button></div>
+        <div className="destination-actions"><button className="button secondary small" onClick={showFolderPicker}>Change folder</button>{snapshot.canOpenFolder !== false && <button className="button secondary small" onClick={() => void post('/api/open', { output: outDir })}>Open</button>}</div>
       </section>
       <label className="check-row"><input type="checkbox" checked={split} onChange={(event) => { setSplit(event.target.checked); try { localStorage.setItem('split', event.target.checked ? '1' : '0'); } catch { /* ignore */ } }} /> Sort into Spotify / SoundCloud subfolders</label>
 
@@ -421,8 +425,10 @@ function App() {
             </article>;
           })}
         </div>
-        <label className="check-row"><input type="checkbox" checked={!!watchState.autostart?.enabled} onChange={(event) => void watchPost('/api/autostart', { enabled: event.target.checked })} />
-          Start this app in the background when I log in{watchState.autostart?.system === 'Windows' ? ' to Windows' : ''}, so new songs download even when this page is closed</label>
+        {watchState.autostart?.supported === false
+          ? <p className="check-row">Checks run whenever the app's Docker container is running, even when this page is closed.</p>
+          : <label className="check-row"><input type="checkbox" checked={!!watchState.autostart?.enabled} onChange={(event) => void watchPost('/api/autostart', { enabled: event.target.checked })} />
+            Start this app in the background when I log in{watchState.autostart?.system === 'Windows' ? ' to Windows' : ''}, so new songs download even when this page is closed</label>}
       </section>}
 
       <section className="queue-section">

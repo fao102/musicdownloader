@@ -6,7 +6,49 @@ Drop a single track or a whole playlist, pick a folder, and watch it download.
 Built on top of [spotDL](https://github.com/spotDL/spotify-downloader) (Spotify links and searches)
 and [scdl](https://github.com/scdl-org/scdl) (SoundCloud links).
 
-## Setup
+## Quick start with Docker (easiest)
+
+All you need is [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows / macOS)
+or Docker Engine (Linux). Python, Node, ffmpeg and everything else are inside the container.
+
+```bash
+git clone <your-repo-url>
+cd <repo-folder>
+docker compose up -d
+```
+
+Open **http://127.0.0.1:8765**. The first start builds the image (a few minutes); later starts are instant.
+
+- **Your music** is saved in the `music` folder next to `docker-compose.yml`. To use another folder,
+  create a `.env` file there with `MUSIC_DIR=/path/to/your/Music` (Windows: `MUSIC_DIR=C:/Users/you/Music`).
+- **Logins, the queue and watched playlists** live in a Docker volume, so they survive restarts,
+  rebuilds and updates.
+- **It keeps running**: the container starts again whenever Docker starts, so watched playlists keep
+  getting checked without the page open (no "start when I log in" needed).
+- **SoundCloud**: there's no login window inside a container, so **Log in with SoundCloud** asks for your
+  browser's `oauth_token` cookie instead (the dialog explains where to find it).
+- **Spotify login** works as described below; the redirect URI is the same
+  (`http://127.0.0.1:8765/auth/spotify/callback`). Keys can go in the same `.env` file.
+- The **Open** folder button is hidden: open your `music` folder on your computer instead.
+
+Settings you can put in `.env` (all optional):
+
+| Setting | Default | What it does |
+|---------|---------|--------------|
+| `MUSIC_DIR` | `./music` | Where songs are saved on your computer |
+| `MUSICDL_PORT` | `8765` | The port in the address you open |
+| `PUID` / `PGID` | `1000` | Linux/macOS: the user that owns downloaded files (`id -u` / `id -g`) |
+| `SPOTIFY_CLIENT_ID` etc. | | Same keys as in `.env.example` |
+
+Useful commands: `docker compose logs -f` (see what it's doing), `docker compose down` (stop),
+`git pull && docker compose up -d --build` (update).
+
+By default the app is only reachable from the computer it runs on. To use it from other devices
+on your network (e.g. on a home server), change the `ports` line in `docker-compose.yml` to
+`"8765:8765"` and add `MUSICDL_ALLOWED_HOSTS=<server-ip>:8765` to `.env`. Anyone on your network
+can then use it, so only do this on a network you trust.
+
+## Setup (without Docker)
 
 Requires Python 3.9+ and Node.js 18+ (for building the React frontend).
 
@@ -139,6 +181,7 @@ React UI ──HTTP──> FastAPI (`api.py`) ──> musicdl.py ──> spotDL 
 | `browser_login.py` | SoundCloud login window (Playwright) that captures the website login |
 | `watcher.py`  | Re-checks watched playlists on a schedule and queues their new songs    |
 | `autostart.py`| "Start in the background when I log in" (Windows / macOS / Linux)       |
+| `Dockerfile`, `docker-compose.yml` | The container: app + ffmpeg + Deno, data volume, music folder |
 | `store.py`    | SQLite persistence: `accounts` (logins), `jobs` (queue + history), `settings`, `watches` + `watch_songs` (watched playlists and every song seen, with its outcome) |
 | `config.py`   | Reads settings from the environment / `.env`                            |
 

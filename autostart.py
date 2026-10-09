@@ -44,8 +44,15 @@ def enabled() -> bool:
     return _entry().is_file()
 
 
+def supported() -> bool:
+    """In Docker the container's restart policy starts the app, not a login item."""
+    return os.environ.get("MUSICDL_DOCKER") != "1"
+
+
 def status() -> dict:
-    return {"enabled": enabled(), "system": platform.system(), "path": str(_entry())}
+    if not supported():
+        return {"enabled": False, "supported": False, "system": "Docker", "path": ""}
+    return {"enabled": enabled(), "supported": True, "system": platform.system(), "path": str(_entry())}
 
 
 def _xml(s: str) -> str:
@@ -53,6 +60,8 @@ def _xml(s: str) -> str:
 
 
 def enable() -> dict:
+    if not supported():
+        raise OSError("Not available in Docker: the container starts with Docker instead.")
     entry = _entry()
     entry.parent.mkdir(parents=True, exist_ok=True)
     system = platform.system()

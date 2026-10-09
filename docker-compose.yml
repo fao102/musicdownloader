@@ -1,0 +1,35 @@
+# Drop & Download with Docker:   docker compose up -d   ->   http://127.0.0.1:8765
+#
+# Optional settings (put them in a .env file next to this one, or in your shell):
+#   MUSIC_DIR=/path/to/your/Music   where songs are saved on your computer (default: ./music)
+#   MUSICDL_PORT=8765                the port you open in your browser
+#   PUID / PGID                      the user that owns downloaded files (default 1000:1000;
+#                                    run `id -u` / `id -g` on Linux/macOS to find yours)
+#   SPOTIFY_CLIENT_ID=...            and the other keys from .env.example
+services:
+  musicdl:
+    build: .
+    image: musicdl:latest
+    container_name: musicdl
+    restart: unless-stopped        # starts again with Docker, so watched playlists keep updating
+    ports:
+      # Only reachable from this computer. To open it on your network, see the README.
+      - "127.0.0.1:${MUSICDL_PORT:-8765}:8765"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # These win over .env so the container always listens where the port mapping expects.
+      MUSICDL_HOST: 0.0.0.0
+      MUSICDL_PORT: "8765"
+      MUSICDL_DATA: /data
+      MUSICDL_OUTPUT: /music
+      MUSICDL_PUBLIC_URL: "http://127.0.0.1:${MUSICDL_PORT:-8765}"
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+    volumes:
+      - musicdl-data:/data                 # logins, queue, watched playlists, downloader settings
+      - ${MUSIC_DIR:-./music}:/music       # your downloaded music
+
+volumes:
+  musicdl-data:

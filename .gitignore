@@ -9,6 +9,7 @@
 
 # Downloaded music and download history
 downloads/
+music/
 *.mp3
 *.flac
 *.m4a
