@@ -197,9 +197,7 @@ def worker() -> None:
 
 
 def allowed_hosts() -> set[str]:
-    if HOST in {"0.0.0.0", "::"}:
-        return set()
-    return {f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"[::1]:{PORT}", f"{HOST}:{PORT}"}
+    return config.allowed_hosts()
 
 
 @asynccontextmanager
@@ -294,7 +292,9 @@ def get_state():
             {key: value for key, value in job.items() if key != "log"} | {"log": job["log"][-80:]}
             for job in sorted(jobs.values(), key=lambda item: -item["id"])
         ]
-    return {"jobs": data, "defaultOutput": DEFAULT_OUT, "ffmpeg": bool(musicdl.find_ffmpeg())}
+    return {"jobs": data, "defaultOutput": DEFAULT_OUT, "ffmpeg": bool(musicdl.find_ffmpeg()),
+            # In Docker there's no file explorer to open the download folder in.
+            "canOpenFolder": not config.IN_DOCKER}
 
 
 @app.get("/api/browse")

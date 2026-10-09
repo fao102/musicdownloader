@@ -63,6 +63,7 @@ def main() -> None:
     for account in accounts.status():
         state = (f"connected as {account['displayName']}" if account["connected"]
                  else "ready to log in" if account["loginConfigured"] or account.get("browserLogin")
+                 else "connect it in the app with a token" if account.get("tokenPaste")
                  else "login needs a one-time setup (see the app)")
         print(f"{account['name']}: {state}")
     watching = len(store.list_watches())
@@ -72,6 +73,8 @@ def main() -> None:
     if not (config.HERE / "frontend" / "dist" / "index.html").is_file():
         print("React bundle not built yet. Run: npm --prefix frontend run build  (or for development:"
               " npm --prefix frontend run dev)")
+    elif config.IN_DOCKER:
+        print(f"Open {url} in your browser.")
     elif not background:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     # uvicorn's default logging config expects real console streams; keep it simple in the background.

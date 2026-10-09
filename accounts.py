@@ -145,7 +145,8 @@ def _public(service: str, acc: dict | None) -> dict:
         "loginConfigured": login_configured(service),
         "needsSecret": service == "soundcloud",
         "tokenPaste": service == "soundcloud",
-        "browserLogin": service == "soundcloud",
+        # The login window needs a desktop; in Docker, SoundCloud connects with a token instead.
+        "browserLogin": service == "soundcloud" and not config.IN_DOCKER,
         "redirectUri": config.redirect_uri(service),
         "setup": p["setup"].format(redirect=config.redirect_uri(service)),
         "connected": acc is not None,
