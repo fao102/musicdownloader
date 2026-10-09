@@ -46,7 +46,9 @@ RUN grep -viE '^\s*playwright' requirements.txt > /tmp/requirements.txt \
 COPY *.py ./
 COPY --from=frontend /src/frontend/dist ./frontend/dist
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint
-RUN chmod +x /usr/local/bin/docker-entrypoint \
+# (strip Windows line endings in case the checkout converted them)
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint \
+ && chmod +x /usr/local/bin/docker-entrypoint \
  && mkdir -p /data/home /music
 
 VOLUME ["/data", "/music"]
