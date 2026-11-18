@@ -21,8 +21,9 @@ jobs:
 
       - name: Build React frontend
         run: |
-          npm --prefix frontend install
-          npm --prefix frontend run build
+          npm install
+          npm run build
+        working-directory: frontend
 
       - name: Create Windows package
         shell: pwsh
