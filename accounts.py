@@ -547,7 +547,7 @@ def _soundcloud_tracks(token: str, kind: str, list_id: str) -> list[dict]:
             rows = _paged("soundcloud", f"/users/{user_id}/tracks?limit=200&linked_partitioning=1{q}",
                           token, "collection", "next_href", base)
         else:
-            rows = _api("soundcloud", f"/playlists/{list_id}?representation=full{q.replace('&', '?', 1)}",
+            rows = _api("soundcloud", f"/playlists/{list_id}?representation=full{q}",
                         token, base).get("tracks") or []
             # api-v2 only sends full details for the first few songs; fetch the rest by id.
             stubs = [str(r["id"]) for r in rows if r.get("id") and not r.get("permalink_url")]

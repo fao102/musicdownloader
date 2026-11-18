@@ -488,8 +488,6 @@ def test_soundcloud_api_v2_playlist_fills_in_stub_tracks(http, monkeypatch):
     assert http.calls[1]["url"].endswith("/tracks?ids=2,3&client_id=CID")
 
 
-@pytest.mark.xfail(strict=True, reason="bug: playlist URL gets a second '?' "
-                                       "('?representation=full?client_id=...'), so client_id isn't sent")
 def test_soundcloud_api_v2_playlist_sends_client_id(http, monkeypatch):
     store.save_account("soundcloud", method="token", access_token="C",
                        extra={"api_base": "https://api-v2.soundcloud.com", "id": 5})
