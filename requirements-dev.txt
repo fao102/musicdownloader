@@ -1,0 +1,6 @@
+# Test dependencies (on top of requirements.txt):  pip install -r requirements-dev.txt
+# Run the tests with:  python -m pytest
+-r requirements.txt
+pytest>=8
+# Starlette 0.27's TestClient needs the pre-0.28 httpx API.
+httpx>=0.24,<0.28

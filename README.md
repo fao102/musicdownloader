@@ -168,6 +168,16 @@ never written to the job logs.
 - Private SoundCloud tracks need a connected account; Go+ tracks may still be unavailable.
 - For personal use. Respect artists' rights and the terms of the services you download from.
 
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests use a temporary database and fake the network and the downloaders, so they never touch
+your saved accounts, the internet or spotDL / scdl.
+
 ## Troubleshooting
 
 - **SoundCloud: "Error while reading config file ... scdl.cfg"** - scdl expects a settings file at

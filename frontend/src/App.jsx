@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 const LINK_RE = /(https?:\/\/(?:open\.spotify\.com|(?:www\.|m\.|on\.)?soundcloud\.com)\/[^\s"'<>]+|spotify:(?:track|album|playlist|artist):[A-Za-z0-9]+)/gi;
 const FORMATS = ['mp3', 'flac', 'm4a', 'opus', 'ogg', 'wav'];
 const activeStatuses = new Set(['queued', 'running']);
+const QUEUE_PREVIEW_LIMIT = 5;
 
 async function request(path, options) {
   const response = await fetch(path, options);
@@ -58,6 +59,7 @@ function App() {
   const [modal, setModal] = useState('');
   const [busy, setBusy] = useState(false);
   const [openLogs, setOpenLogs] = useState(() => new Set());
+  const [showAllQueued, setShowAllQueued] = useState(false);
   const [folderPath, setFolderPath] = useState('');
   const [folderInfo, setFolderInfo] = useState(null);
   const [folderName, setFolderName] = useState('');
@@ -338,6 +340,10 @@ function App() {
 
   const jobs = snapshot.jobs || [];
   const counts = Object.fromEntries(['running', 'queued', 'done', 'failed'].map((status) => [status, jobs.filter((job) => job.status === status).length]));
+  const downloadingJobs = jobs.filter((job) => job.status === 'running');
+  const queuedJobs = jobs.filter((job) => job.status === 'queued');
+  const finishedJobs = jobs.filter((job) => job.status === 'done' || job.status === 'failed' || job.status === 'cancelled');
+  const visibleQueuedJobs = showAllQueued ? queuedJobs : queuedJobs.slice(0, QUEUE_PREVIEW_LIMIT);
   const connectedAccount = (service) => accounts.find((account) => account.service === service);
   const closeModal = () => setModal('');
 
@@ -430,23 +436,58 @@ function App() {
           <div className="queue-tools"><span className="queue-stats">{jobs.length ? `${counts.running} running · ${counts.queued} queued · ${counts.done} done${counts.failed ? ` · ${counts.failed} failed` : ''}` : 'Ready when you are'}</span>
             <button className="button secondary small" onClick={() => void post('/api/clear')}>Clear finished</button></div>
         </div>
-        {!jobs.length ? <div className="empty-state"><span>◌</span><strong>Your queue is clear</strong><p>Drop a playlist or add a search to get started.</p></div> : <div className="job-list">
-          {jobs.map((job) => {
-            const percent = job.total ? Math.min(100, Math.round(job.done / job.total * 100)) : job.status === 'done' ? 100 : 0;
-            const isOpen = openLogs.has(job.id);
-            const label = jobLabel(job);
-            return <article className="job-card" key={job.id}>
-              <div className="job-main"><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div>
-                <span className={`status ${job.status}`}>{job.status}</span>
-                {job.status === 'queued' && <button className="button secondary tiny" onClick={() => void cancelJob(job.id)}>Cancel</button>}
-                {(job.status === 'failed' || job.status === 'cancelled') && <button className="button secondary tiny" onClick={() => void post('/api/retry', { id: job.id })}>Retry</button>}
-              </div>
-              {(job.status === 'running' || job.status === 'done') && <div className={`progress ${job.status === 'running' && !job.total ? 'indeterminate' : ''}`}><i style={{ width: `${percent}%` }} /></div>}
-              <div className="job-meta"><span>{job.total ? `${job.done} / ${job.total} tracks · ` : job.done ? `${job.done} tracks · ` : ''}{job.output.split(/[\\/]/).filter(Boolean).pop() || job.output}</span>
-                {job.log.length > 0 && <button className="log-toggle" onClick={() => setOpenLogs((old) => { const next = new Set(old); next.has(job.id) ? next.delete(job.id) : next.add(job.id); return next; })}>{isOpen ? 'Hide log −' : `View log +${job.log.length}`}</button>}</div>
-              {isOpen && <pre className="job-log">{job.log.join('\n')}</pre>}
-            </article>;
-          })}
+        {!jobs.length ? <div className="empty-state"><span>◌</span><strong>Your queue is clear</strong><p>Drop a playlist or add a search to get started.</p></div> : <div className="queue-grid">
+          <div className="queue-column">
+            <div className="queue-column-heading"><div className="eyebrow">CURRENTLY DOWNLOADING</div><span className="queue-total">{downloadingJobs.length}</span></div>
+            {downloadingJobs.length ? <div className="job-list">
+              {downloadingJobs.map((job) => {
+                const percent = job.total ? Math.min(100, Math.round(job.done / job.total * 100)) : 0;
+                const isOpen = openLogs.has(job.id);
+                const label = jobLabel(job);
+                return <article className="job-card" key={job.id}>
+                  <div className="job-main"><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div><span className="status running">running</span></div>
+                  <div className={`progress ${!job.total ? 'indeterminate' : ''}`}><i style={{ width: `${percent}%` }} /></div>
+                  <div className="job-meta"><span>{job.total ? `${job.done} / ${job.total} tracks · ` : job.done ? `${job.done} tracks · ` : ''}{job.output.split(/[\\/]/).filter(Boolean).pop() || job.output}</span>
+                    {job.log.length > 0 && <button className="log-toggle" onClick={() => setOpenLogs((old) => { const next = new Set(old); next.has(job.id) ? next.delete(job.id) : next.add(job.id); return next; })}>{isOpen ? 'Hide log −' : `View log +${job.log.length}`}</button>}</div>
+                  {isOpen && <pre className="job-log">{job.log.join('\n')}</pre>}
+                </article>;
+              })}
+            </div> : <div className="queue-empty">Nothing downloading right now</div>}
+          </div>
+          <div className="queue-column">
+            <div className="queue-column-heading"><div className="eyebrow">QUEUED NEXT</div><span className="queue-total">{queuedJobs.length}</span></div>
+            {queuedJobs.length ? <div className="job-list">
+              {visibleQueuedJobs.map((job) => {
+                const isOpen = openLogs.has(job.id);
+                const label = jobLabel(job);
+                return <article className="job-card" key={job.id}>
+                  <div className="job-main"><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div>
+                    <button className="button secondary tiny" onClick={() => void cancelJob(job.id)}>Cancel</button></div>
+                  <div className="job-meta"><span>{job.output.split(/[\\/]/).filter(Boolean).pop() || job.output}</span>
+                    {job.log.length > 0 && <button className="log-toggle" onClick={() => setOpenLogs((old) => { const next = new Set(old); next.has(job.id) ? next.delete(job.id) : next.add(job.id); return next; })}>{isOpen ? 'Hide log −' : `View log +${job.log.length}`}</button>}</div>
+                  {isOpen && <pre className="job-log">{job.log.join('\n')}</pre>}
+                </article>;
+              })}
+              {queuedJobs.length > QUEUE_PREVIEW_LIMIT && <button className="button secondary small queue-expand" onClick={() => setShowAllQueued((shown) => !shown)}>{showAllQueued ? 'Show less' : `Show ${queuedJobs.length - QUEUE_PREVIEW_LIMIT} more`}</button>}
+            </div> : <div className="queue-empty">No songs waiting in the queue</div>}
+            {finishedJobs.length > 0 && <div className="finished-list">
+              <div className="queue-column-heading finished-heading"><div className="eyebrow">RECENT RESULTS</div><span className="queue-total">{finishedJobs.length}</span></div>
+              {finishedJobs.map((job) => {
+                const isOpen = openLogs.has(job.id);
+                const label = jobLabel(job);
+                return <article className="job-card" key={job.id}>
+                  <div className="job-main"><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div>
+                    <span className={`status ${job.status}`}>{job.status}</span>
+                    {(job.status === 'failed' || job.status === 'cancelled') && <button className="button secondary tiny" onClick={() => void post('/api/retry', { id: job.id })}>Retry</button>}
+                  </div>
+                  {job.status === 'done' && <div className="progress"><i style={{ width: '100%' }} /></div>}
+                  <div className="job-meta"><span>{job.total ? `${job.done} / ${job.total} tracks · ` : job.done ? `${job.done} tracks · ` : ''}{job.output.split(/[\\/]/).filter(Boolean).pop() || job.output}</span>
+                    {job.log.length > 0 && <button className="log-toggle" onClick={() => setOpenLogs((old) => { const next = new Set(old); next.has(job.id) ? next.delete(job.id) : next.add(job.id); return next; })}>{isOpen ? 'Hide log −' : `View log +${job.log.length}`}</button>}</div>
+                  {isOpen && <pre className="job-log">{job.log.join('\n')}</pre>}
+                </article>;
+              })}
+            </div>}
+          </div>
         </div>}
       </section>
       <footer>Downloads run on this computer. Respect artists’ rights and the services’ terms.</footer>
