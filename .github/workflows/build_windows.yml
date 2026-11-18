@@ -1,0 +1,50 @@
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build React frontend
+        run: |
+          npm install
+          npm run build
+        working-directory: frontend
+
+      - name: Create Windows package
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "drop-and-download"
+          $archive = Join-Path $env:RUNNER_TEMP "source.zip"
+
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          git archive --format=zip --output="$archive" HEAD
+          Expand-Archive -Path $archive -DestinationPath $stage -Force
+          Copy-Item -Path frontend/dist -Destination "$stage/frontend/dist" -Recurse -Force
+
+          Compress-Archive `
+            -Path "$stage/*" `
+            -DestinationPath "Drop-and-Download-Windows.zip" `
+            -Force
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Drop-and-Download-Windows
+          path: Drop-and-Download-Windows.zip
+          if-no-files-found: error
+          retention-days: 14
