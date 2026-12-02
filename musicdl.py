@@ -304,7 +304,9 @@ def download_soundcloud(job: Job, scdl: list[str], out: Path, fmt: str, log=None
     if len(parts) == 1:
         cmd.append("-t")                                 # the user's uploaded tracks
     if fmt == "mp3":
-        cmd.append("--onlymp3")
+        # Not --onlymp3: many tracks now only have AAC streams, so that fails with
+        # "Requested format is not available". Take the best stream and convert to mp3.
+        cmd += ["--yt-dlp-args", "-x --audio-format mp3 --audio-quality 0"]
     elif fmt == "flac":
         cmd.append("--flac")
     lines: list[str] = []

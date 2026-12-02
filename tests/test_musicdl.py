@@ -209,7 +209,8 @@ def test_download_soundcloud_profile_mp3_command(scdl_home, fake_run):
     cmd = fake_run[0]
     assert cmd[:3] == ["scdl", "-l", job.clean]
     assert cmd[cmd.index("--path") + 1] == str(out / "SoundCloud")
-    assert "-t" in cmd and "--onlymp3" in cmd
+    assert "-t" in cmd and "--onlymp3" not in cmd
+    assert cmd[cmd.index("--yt-dlp-args") + 1] == "-x --audio-format mp3 --audio-quality 0"
     assert "--auth-token" not in cmd
 
 
