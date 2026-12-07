@@ -1,0 +1,52 @@
+name: Release
+
+# Push a version tag (git tag v1.0.0 && git push origin v1.0.0) to publish the downloadable app
+# on the Releases page. Run it by hand to just build the zip (kept as a workflow artifact).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: |
+          pip install -r requirements-dev.txt
+          python -m pytest -q
+
+      - name: Build frontend
+        run: |
+          npm --prefix frontend install
+          npm --prefix frontend run build
+
+      - name: Package app
+        run: python scripts/package.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Drop-and-Download
+          path: release/Drop-and-Download.zip
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/Drop-and-Download.zip \
+            --title "Drop & Download $GITHUB_REF_NAME" --generate-notes
