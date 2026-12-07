@@ -9,6 +9,24 @@ and [scdl](https://github.com/scdl-org/scdl) (SoundCloud links).
 **[Try the live demo](https://fao102.github.io/musicdownloader/)** (sample data, nothing downloads) ·
 **[Download the app](https://github.com/fao102/musicdownloader/releases/latest/download/Drop-and-Download.zip)**
 
+![Drop & Download: connected accounts, a drop zone for links, and the download folder](docs/screenshots/main.png)
+
+## A quick look
+
+**Your queue.** See what's downloading, and put the queue in any order: **Top** sends a song next,
+**↑ / ↓** nudge it, or drag it into place. **Add to top** skips the line when you add something.
+
+![The download queue: a playlist downloading, songs waiting with Top, up and down buttons, and recent results](docs/screenshots/queue.png)
+
+**Your library.** Connect Spotify or SoundCloud to browse your playlists and likes, download them
+whole, **Watch** them for new songs, or pick just the tracks you want.
+
+| Your playlists | Choose songs |
+|---|---|
+| ![Your Spotify library: playlists with Choose songs, Watch and Download all](docs/screenshots/library.png) | ![Picking songs from a playlist, with five selected](docs/screenshots/choose-songs.png) |
+
+<sub>Screenshots are from the [live demo](https://fao102.github.io/musicdownloader/), so the songs and accounts are made up.</sub>
+
 ## Install (the easy way)
 
 1. Install [Python 3.9 or newer](https://www.python.org/downloads/) (on Windows, tick
