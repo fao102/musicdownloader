@@ -23,7 +23,7 @@ from pathlib import Path
 
 import config
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     log       TEXT NOT NULL DEFAULT '[]',    -- JSON list of the last log lines
     added     REAL NOT NULL,
     started   REAL,
-    finished  REAL
+    finished  REAL,
+    position  REAL                           -- order in the queue (lowest downloads first); added in v4
 );
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 
@@ -98,7 +99,7 @@ CREATE INDEX IF NOT EXISTS watch_songs_job ON watch_songs(job_id);
 """
 
 JOB_FIELDS = ("input", "title", "source", "kind", "format", "output", "split", "status",
-              "done", "total", "log", "added", "started", "finished")
+              "done", "total", "log", "added", "started", "finished", "position")
 ACCOUNT_FIELDS = ("method", "user_id", "display_name", "profile_url", "avatar_url", "access_token",
                   "refresh_token", "expires_at", "scope", "extra")
 
@@ -127,6 +128,11 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version < SCHEMA_VERSION:
             conn.executescript(SCHEMA)
+            # Tables made before version 4 have no queue order column; existing jobs keep their
+            # old first-in-first-out order (api.py falls back to the job id).
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+            if "position" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN position REAL")
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         _conn = conn
         return conn

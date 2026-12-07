@@ -4,6 +4,7 @@ const LINK_RE = /(https?:\/\/(?:open\.spotify\.com|(?:www\.|m\.|on\.)?soundcloud
 const FORMATS = ['mp3', 'flac', 'm4a', 'opus', 'ogg', 'wav'];
 const activeStatuses = new Set(['queued', 'running']);
 const QUEUE_PREVIEW_LIMIT = 5;
+const JOB_DRAG_TYPE = 'application/x-musicdl-job'; // dragging a queue item, not dropping links in
 
 async function request(path, options) {
   const response = await fetch(path, options);
@@ -60,6 +61,8 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [openLogs, setOpenLogs] = useState(() => new Set());
   const [showAllQueued, setShowAllQueued] = useState(false);
+  const [draggedJob, setDraggedJob] = useState(null);
+  const [dropTarget, setDropTarget] = useState(null);
   const [folderPath, setFolderPath] = useState('');
   const [folderInfo, setFolderInfo] = useState(null);
   const [folderName, setFolderName] = useState('');
@@ -169,12 +172,12 @@ function App() {
     try { localStorage.setItem('out', value); } catch { /* storage may be disabled */ }
   };
 
-  const add = async (items, titles = {}, folder = '') => {
+  const add = async (items, titles = {}, folder = '', top = false) => {
     if (!items.length) { notify('No Spotify or SoundCloud links found'); return; }
     try {
       const data = await request('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, titles, folder, format, output: outDir || snapshot.defaultOutput, split }) });
-      notify(data.added.length ? `Added ${data.added.length} to the queue` : 'Already in the queue');
+        body: JSON.stringify({ items, titles, folder, format, output: outDir || snapshot.defaultOutput, split, top }) });
+      notify(data.added.length ? `Added ${data.added.length} to the ${top ? 'top of the ' : ''}queue` : 'Already in the queue');
       await refresh();
     } catch (error) { notify(error.message); }
   };
@@ -194,9 +197,22 @@ function App() {
     await post('/api/cancel', { id });
   };
 
+  // Put the queued downloads in a new order (ids front to back): show it straight away, then save it.
+  const reorderQueue = async (ids) => {
+    const rank = new Map(ids.map((id, index) => [id, index]));
+    const slots = (snapshot.jobs || []).filter((job) => rank.has(job.id)).map((job) => job.position).sort((a, b) => a - b);
+    setSnapshot((current) => ({ ...current, jobs: (current.jobs || []).map((job) => rank.has(job.id) ? { ...job, position: slots[rank.get(job.id)] } : job) }));
+    await post('/api/reorder', { ids });
+  };
+  const moveJob = (ids, id, index) => {
+    const order = ids.filter((item) => item !== id);
+    order.splice(Math.max(0, Math.min(index, order.length)), 0, id);
+    if (order.some((item, i) => item !== ids[i])) void reorderQueue(order);
+  };
+
   const handleDrop = async (event) => {
     event.preventDefault(); dragDepth.current = 0; setDragging(false);
-    if (modal) return;
+    if (modal || event.dataTransfer.types.includes(JOB_DRAG_TYPE)) return;
     let contents = '';
     for (const file of event.dataTransfer.files || []) {
       if (/\.(txt|csv|m3u8?)$/i.test(file.name) || file.type.startsWith('text')) contents += `\n${await file.text()}`;
@@ -206,7 +222,7 @@ function App() {
   };
 
   useEffect(() => {
-    const enter = (event) => { event.preventDefault(); dragDepth.current += 1; setDragging(true); };
+    const enter = (event) => { event.preventDefault(); if (event.dataTransfer?.types.includes(JOB_DRAG_TYPE)) return; dragDepth.current += 1; setDragging(true); };
     const leave = (event) => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false); };
     const over = (event) => event.preventDefault();
     const drop = (event) => { void handleDrop(event); };
@@ -341,7 +357,8 @@ function App() {
   const jobs = snapshot.jobs || [];
   const counts = Object.fromEntries(['running', 'queued', 'done', 'failed'].map((status) => [status, jobs.filter((job) => job.status === status).length]));
   const downloadingJobs = jobs.filter((job) => job.status === 'running');
-  const queuedJobs = jobs.filter((job) => job.status === 'queued');
+  const queuedJobs = jobs.filter((job) => job.status === 'queued').sort((a, b) => (a.position ?? a.id) - (b.position ?? b.id) || a.id - b.id);
+  const queuedIds = queuedJobs.map((job) => job.id);
   const finishedJobs = jobs.filter((job) => job.status === 'done' || job.status === 'failed' || job.status === 'cancelled');
   const visibleQueuedJobs = showAllQueued ? queuedJobs : queuedJobs.slice(0, QUEUE_PREVIEW_LIMIT);
   const connectedAccount = (service) => accounts.find((account) => account.service === service);
@@ -385,11 +402,12 @@ function App() {
         <p>Drag links from Spotify or SoundCloud, drop a text file, or paste a link below.</p>
         {dragging && <div className="drop-hint">Release to add to your queue</div>}
       </section>
-      <form className="add-form" onSubmit={(event) => { event.preventDefault(); if (text.trim()) { void add(extract(text, true)); setText(''); } }}>
+      <form className="add-form" onSubmit={(event) => { event.preventDefault(); if (text.trim()) { void add(extract(text, true), {}, '', event.nativeEvent.submitter?.name === 'top'); setText(''); } }}>
         <input id="entry" value={text} onChange={(event) => setText(event.target.value)} placeholder="Paste links, or type Artist - Title" autoComplete="off" />
         <select aria-label="Audio format" value={format} onChange={(event) => { setFormat(event.target.value); try { localStorage.setItem('fmt', event.target.value); } catch { /* ignore */ } }}>
           {FORMATS.map((item) => <option key={item} value={item}>{item.toUpperCase()}</option>)}
         </select>
+        <button className="button secondary add-top-button" type="submit" name="top" title="Download these before everything already waiting">Add to top</button>
         <button className="button add-button" type="submit">Add to queue <span>↗</span></button>
       </form>
 
@@ -457,11 +475,21 @@ function App() {
           <div className="queue-column">
             <div className="queue-column-heading"><div className="eyebrow">QUEUED NEXT</div><span className="queue-total">{queuedJobs.length}</span></div>
             {queuedJobs.length ? <div className="job-list">
-              {visibleQueuedJobs.map((job) => {
+              {visibleQueuedJobs.map((job, index) => {
                 const isOpen = openLogs.has(job.id);
                 const label = jobLabel(job);
-                return <article className="job-card" key={job.id}>
-                  <div className="job-main"><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div>
+                const dragClass = draggedJob === job.id ? ' dragging-job' : dropTarget === job.id && draggedJob !== null ? ' drop-target' : '';
+                return <article className={`job-card queued-card${dragClass}`} key={job.id} draggable
+                  onDragStart={(event) => { event.dataTransfer.setData(JOB_DRAG_TYPE, String(job.id)); event.dataTransfer.effectAllowed = 'move'; setDraggedJob(job.id); }}
+                  onDragEnd={() => { setDraggedJob(null); setDropTarget(null); }}
+                  onDragOver={(event) => { if (draggedJob === null) return; event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(job.id); }}
+                  onDrop={(event) => { if (draggedJob === null) return; event.preventDefault(); event.stopPropagation(); moveJob(queuedIds, draggedJob, queuedIds.indexOf(job.id)); setDraggedJob(null); setDropTarget(null); }}>
+                  <div className="job-main"><span className="drag-handle" title="Drag to reorder" aria-hidden="true">⠿</span><span className="queue-position">{index + 1}</span><span className={`service-tag ${job.source}`}>{job.source}</span><div className="job-title"><strong title={job.input}>{label}</strong><small>{job.kind === 'collection' ? 'Playlist' : 'Song'} · {job.format.toUpperCase()}</small></div>
+                    <div className="reorder-buttons">
+                      <button className="button secondary tiny" disabled={index === 0} title="Download this next" onClick={() => moveJob(queuedIds, job.id, 0)}>Top</button>
+                      <button className="button secondary tiny" disabled={index === 0} aria-label="Move up" title="Move up" onClick={() => moveJob(queuedIds, job.id, index - 1)}>↑</button>
+                      <button className="button secondary tiny" disabled={index === queuedIds.length - 1} aria-label="Move down" title="Move down" onClick={() => moveJob(queuedIds, job.id, index + 1)}>↓</button>
+                    </div>
                     <button className="button secondary tiny" onClick={() => void cancelJob(job.id)}>Cancel</button></div>
                   <div className="job-meta"><span>{job.output.split(/[\\/]/).filter(Boolean).pop() || job.output}</span>
                     {job.log.length > 0 && <button className="log-toggle" onClick={() => setOpenLogs((old) => { const next = new Set(old); next.has(job.id) ? next.delete(job.id) : next.add(job.id); return next; })}>{isOpen ? 'Hide log −' : `View log +${job.log.length}`}</button>}</div>
