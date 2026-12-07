@@ -6,7 +6,25 @@ Drop a single track or a whole playlist, pick a folder, and watch it download.
 Built on top of [spotDL](https://github.com/spotDL/spotify-downloader) (Spotify links and searches)
 and [scdl](https://github.com/scdl-org/scdl) (SoundCloud links).
 
-## Setup
+**[Try the live demo](https://fao102.github.io/musicdownloader/)** (sample data, nothing downloads) ·
+**[Download the app](https://github.com/fao102/musicdownloader/releases/latest/download/Drop-and-Download.zip)**
+
+## Install (the easy way)
+
+1. Install [Python 3.9 or newer](https://www.python.org/downloads/) (on Windows, tick
+   **Add python.exe to PATH** in the installer).
+2. [Download Drop-and-Download.zip](https://github.com/fao102/musicdownloader/releases/latest/download/Drop-and-Download.zip)
+   and unzip it somewhere you'll keep it.
+3. Start it:
+   - **Windows:** double-click `start-windows.bat`
+   - **Mac:** double-click `start-mac.command`. The first time, macOS may say it's from an
+     unidentified developer: right-click it, choose **Open**, then **Open** again.
+   - **Linux:** run `./start-linux.sh`
+
+The first start sets everything up (a minute or two: Python packages, FFmpeg and Deno), then
+opens the app in your browser. Later starts are instant.
+
+## Setup from source
 
 Requires Python 3.9+ and Node.js 18+ (for building the React frontend).
 
@@ -167,6 +185,23 @@ never written to the job logs.
 - Spotify audio is matched and downloaded from YouTube Music, then tagged with Spotify metadata.
 - Private SoundCloud tracks need a connected account; Go+ tracks may still be unavailable.
 - For personal use. Respect artists' rights and the terms of the services you download from.
+
+## Publishing
+
+- **Demo site.** Every push to `main` rebuilds the demo and publishes it to GitHub Pages
+  (`.github/workflows/demo-site.yml`). It's the real UI built with `VITE_DEMO=1`, which swaps the
+  backend for a pretend one in the browser (`frontend/src/demo.js`) with sample songs.
+  To preview it locally: `VITE_DEMO=1 npm --prefix frontend run dev`.
+- **App download.** Push a version tag to publish a release with the zip attached
+  (`.github/workflows/release.yml`):
+
+  ```bash
+  git tag v1.0.0
+  git push origin v1.0.0
+  ```
+
+  The README's download link always points at the newest release. To build the zip yourself:
+  `npm --prefix frontend run build && python scripts/package.py` (writes `release/Drop-and-Download.zip`).
 
 ## Tests
 

@@ -6,7 +6,12 @@ const activeStatuses = new Set(['queued', 'running']);
 const QUEUE_PREVIEW_LIMIT = 5;
 const JOB_DRAG_TYPE = 'application/x-musicdl-job'; // dragging a queue item, not dropping links in
 
+// Demo builds (VITE_DEMO=1) answer from a pretend backend in the browser; normal builds leave it out.
+const DEMO = import.meta.env.VITE_DEMO === '1';
+const DOWNLOAD_URL = import.meta.env.VITE_DOWNLOAD_URL || '#';
+
 async function request(path, options) {
+  if (DEMO) return (await import('./demo.js')).demoRequest(path, options);
   const response = await fetch(path, options);
   let data = {};
   try { data = await response.json(); } catch { /* non-JSON error */ }
@@ -366,6 +371,8 @@ function App() {
 
   return <main className={`app ${dragging ? 'is-dragging' : ''}`}>
     <div className="shell">
+      {DEMO && <div className="demo-banner"><span><strong>Live demo.</strong> Try anything: drop links, reorder the queue, browse the sample library. Nothing is really downloaded.</span>
+        <a className="button small" href={DOWNLOAD_URL}>Get the app ↓</a></div>}
       <header className="hero">
         <div><div className="eyebrow"><span className="pulse" /> LOCAL MUSIC TOOL</div><h1>Drop<span>&amp;</span>Download</h1>
           <p>Spotify · SoundCloud · songs or playlists</p></div>
