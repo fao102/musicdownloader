@@ -117,3 +117,19 @@ def test_watch_songs_upsert_status_and_counts():
     store.set_watch_song_status(11, "failed")
     assert [s["song"] for s in store.watch_songs(w["id"], ("failed",))] == ["s2"]
     assert store.watch_song_counts() == {w["id"]: {"done": 1, "failed": 1}}
+
+
+def test_old_database_gets_queue_position_column(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript(store.SCHEMA.replace(
+        "    finished  REAL,\n    position  REAL                           -- order in the queue (lowest downloads first); added in v4\n",
+        "    finished  REAL\n"))
+    old.execute("PRAGMA user_version=3")
+    assert "position" not in {row[1] for row in old.execute("PRAGMA table_info(jobs)")}
+    old.close()
+    store.close()
+    store.connect(path)
+    jid = store.insert_job(make_job(position=2.5))
+    assert store.load_jobs()[0]["id"] == jid and store.load_jobs()[0]["position"] == 2.5

@@ -56,10 +56,27 @@ def set_job(job: dict, **fields) -> None:
     store.update_job(job["id"], **fields)
 
 
+def queue_end(top: bool = False) -> float:
+    """The position just past the back (or, with top, just before the front) of the queue.
+    Call with jobs_lock held."""
+    positions = [job["position"] for job in jobs.values() if job["status"] == "queued"]
+    if not positions:
+        return 0.0
+    return min(positions) - 1 if top else max(positions) + 1
+
+
+def next_queued() -> dict | None:
+    """The queued job that should download next. Call with jobs_lock held."""
+    queued = [job for job in jobs.values() if job["status"] == "queued"]
+    return min(queued, key=lambda job: (job["position"], job["id"])) if queued else None
+
+
 def queue_items(items: list[str], titles: dict | None = None, folder: str = "", fmt: str = "mp3",
-                output: str | None = None, split: bool = False) -> tuple[dict[str, int], list[int]]:
+                output: str | None = None, split: bool = False,
+                top: bool = False) -> tuple[dict[str, int], list[int]]:
     """Add downloads to the queue. Returns ({item: job id}, ids of newly added jobs). Items already
-    queued or downloading aren't added twice; they map to their existing job.
+    queued or downloading aren't added twice; they map to their existing job. With top, the new
+    items go to the front of the queue (in the order given) instead of the back.
     Used by POST /api/jobs and by the playlist watcher."""
     titles = titles or {}
     fmt = fmt if fmt in FORMATS else "mp3"
@@ -75,6 +92,8 @@ def queue_items(items: list[str], titles: dict | None = None, folder: str = "", 
     added: list[int] = []
     with jobs_lock:
         active = {job["input"]: job["id"] for job in jobs.values() if job["status"] in {"queued", "running"}}
+        new = [item for item in dict.fromkeys(items) if item not in active]
+        start = queue_end(top) - (len(new) - 1 if top else 0)
         for item in dict.fromkeys(items):
             if item in active:
                 ids[item] = active[item]
@@ -84,7 +103,8 @@ def queue_items(items: list[str], titles: dict | None = None, folder: str = "", 
             job = {"input": item, "title": str(title)[:200] if title else None,
                    "source": classified.source, "kind": classified.kind, "format": fmt,
                    "output": str(output), "split": split, "status": "queued", "done": 0,
-                   "total": None, "log": [], "added": time.time(), "started": None, "finished": None}
+                   "total": None, "log": [], "added": time.time(), "started": None, "finished": None,
+                   "position": start + len(added)}
             job["id"] = store.insert_job(job)
             jobs[job["id"]] = job
             ids[item] = job["id"]
@@ -132,6 +152,8 @@ def load_jobs() -> None:
             if job["status"] == "cancelled":
                 continue
             jobs[job["id"]] = job
+            if job.get("position") is None:     # saved before the queue could be reordered
+                job["position"] = float(job["id"])
             if job["status"] == "running":
                 set_job(job, status="queued", started=None,
                         log=job["log"] + ["(app restarted - resuming this download)"])
@@ -144,10 +166,12 @@ def load_jobs() -> None:
 
 def worker() -> None:
     while True:
-        jid = work.get()
+        # Each item put on `work` is a wake-up call for one download; which job runs is decided
+        # here, by queue position, so moving items around the queue takes effect.
+        work.get()
         with jobs_lock:
-            job = jobs.get(jid)
-            if not job or job["status"] != "queued":
+            job = next_queued()
+            if not job:
                 continue
             set_job(job, status="running", started=time.time())
         last_save = [time.time()]
@@ -408,8 +432,30 @@ def add_jobs(body: dict = Body(default={} )):
     items = [str(item).strip() for item in raw_items if str(item).strip()] if isinstance(raw_items, list) else []
     titles = body.get("titles") if isinstance(body.get("titles"), dict) else {}
     _, added = queue_items(items, titles, str(body.get("folder") or ""), body.get("format", "mp3"),
-                           body.get("output") or DEFAULT_OUT, bool(body.get("split", False)))
+                           body.get("output") or DEFAULT_OUT, bool(body.get("split", False)),
+                           top=bool(body.get("top", False)))
     return {"added": added}
+
+
+@app.post("/api/reorder")
+def reorder_queue(body: dict = Body(default={} )):
+    """Put queued downloads in a new order: `ids` lists queued job ids front to back. They take
+    over the queue positions they held between them, so anything not listed (e.g. added a
+    moment ago) keeps its place. Ids that aren't queued any more are ignored."""
+    raw = body.get("ids")
+    if not isinstance(raw, list):
+        raise HTTPException(400, "Expected a list of ids.")
+    try:
+        wanted = [int(jid) for jid in raw]
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "Expected a list of ids.") from exc
+    with jobs_lock:
+        moving = [jobs[jid] for jid in dict.fromkeys(wanted) if jid in jobs and jobs[jid]["status"] == "queued"]
+        slots = sorted(job["position"] for job in moving)
+        for job, position in zip(moving, slots):
+            if job["position"] != position:
+                set_job(job, position=position)
+    return {"ok": True}
 
 
 @app.post("/api/cancel")
@@ -441,7 +487,8 @@ def retry_job(body: dict = Body(default={} )):
     with jobs_lock:
         job = jobs.get(jid)
         if job and job["status"] in {"failed", "cancelled"}:
-            set_job(job, status="queued", done=0, total=None, log=[], started=None, finished=None)
+            set_job(job, status="queued", done=0, total=None, log=[], started=None, finished=None,
+                    position=queue_end())
             watcher.job_finished(job["id"], "queued")
             work.put(job["id"])
     return {"ok": True}

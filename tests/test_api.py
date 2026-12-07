@@ -195,6 +195,52 @@ def test_load_jobs_resumes_running_and_drops_cancelled(client):
     assert cancelled not in {j["id"] for j in store.load_jobs()}
 
 
+def queue_order():
+    return [job["id"] for job in sorted((j for j in api.jobs.values() if j["status"] == "queued"),
+                                        key=lambda j: (j["position"], j["id"]))]
+
+
+def test_add_to_top_of_queue(client):
+    _, (a, b) = api.queue_items(["a", "b"])
+    resp = post(client, "/api/jobs", {"items": ["c", "d"], "top": True})
+    c, d = resp.json()["added"]
+    assert queue_order() == [c, d, a, b]
+    assert api.next_queued()["id"] == c
+
+
+def test_reorder_queue(client):
+    _, ids = api.queue_items(["a", "b", "c", "d"])
+    a, b, c, d = ids
+    api.jobs[a]["status"] = "running"                  # not queued: ignored
+    assert post(client, "/api/reorder", {"ids": [d, a, b, 9999]}).json() == {"ok": True}
+    assert queue_order() == [d, c, b]                  # c wasn't listed, keeps its slot
+    saved = {j["id"]: j["position"] for j in store.load_jobs()}
+    assert saved[d] < saved[c] < saved[b]
+    assert post(client, "/api/reorder", {"ids": "nope"}).status_code == 400
+    assert post(client, "/api/reorder", {"ids": ["x"]}).status_code == 400
+
+
+def test_retry_goes_to_back_of_queue(client):
+    _, (a, b) = api.queue_items(["a", "b"])
+    api.set_job(api.jobs[a], status="failed")
+    post(client, "/api/retry", {"id": a})
+    assert queue_order() == [b, a]
+
+
+def test_worker_follows_queue_order(worker_env, client, monkeypatch):
+    monkeypatch.setattr(musicdl, "download_spotify", lambda *args, **kwargs: True)
+    _, (a, b) = api.queue_items(["a", "b"])
+    post(client, "/api/reorder", {"ids": [b, a]})
+    run_worker(monkeypatch, a, b)                      # wake-ups in add order; runs in queue order
+    assert worker_env == [(b, "done"), (a, "done")]
+
+
+def test_load_jobs_gives_old_jobs_a_position(client):
+    jid = store.insert_job(make_job(title="t"))
+    api.load_jobs()
+    assert api.jobs[jid]["position"] == float(jid)
+
+
 # --------------------------------------------------------------------------- #
 # worker
 # --------------------------------------------------------------------------- #
