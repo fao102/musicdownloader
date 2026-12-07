@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = "Drop-and-Download"
-SKIP = ("tests/", ".github/", "scripts/", "pytest.ini", "requirements-dev.txt", ".gitignore")
+SKIP = ("tests/", ".github/", "scripts/", "docs/", "pytest.ini", "requirements-dev.txt", ".gitignore")
 EXECUTABLE = {"start-mac.command", "start-linux.sh"}
 
 
